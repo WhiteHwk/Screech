@@ -5,7 +5,12 @@ const Track* Playlist::current() const
 	int count = static_cast<int>(tracks.size());
 	if (currentTrack <0 || currentTrack>count - 1 || tracks.empty()) return nullptr;
 	return &tracks[currentTrack];
-	
+
+}
+const Track* Playlist::at(int index) const
+{
+	if (index < 0 || index >= static_cast<int>(tracks.size())) return nullptr;
+	return &tracks[index];
 }
 void Playlist::add(const Track& song)
 {

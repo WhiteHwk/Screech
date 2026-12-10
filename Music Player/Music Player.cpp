@@ -1,6 +1,8 @@
 ﻿// Music Player.cpp : Defines the entry point for the application.
 //
 #define NOMINMAX
+#include <filesystem>
+#include <vector>
 #include "Music Player.h"
 
 using namespace std;
@@ -27,7 +29,7 @@ bool startPlayingSong(AudioPlayer& player, const Playlist& playlist)
 		cout << "Could not load. " << curr->filePath.filename().string() << endl;
 		return false;
 	}
-	
+
 	cout << "Length: " << formatTime(curr->duration) << " minutes" << endl;
 	cout << "Now playing: " << curr->title << " by " << curr->artist << " from the album " << curr->album << endl;
 	player.play();
@@ -52,17 +54,33 @@ int main(int argc, char** argv)
 		cout << "No songs found in the directory." << endl;
 		return -1;
 	}
+	std::vector<Album> albums = buildAlbums(playlist);
 
-	if(!startPlayingSong(player, playlist)) return -1;
+	auto onFolder = [&](const std::filesystem::path& folder) -> int
+	{
+		Playlist fresh;
+		int count = scanFolder(folder, fresh);
+		if (count < 0) return -1;
+		playlist = fresh;
+		albums = buildAlbums(playlist);
+		return count;
+	};
+	bool useConsole = (argc > 1 && string(argv[1]) == "--console");
+	if (!useConsole)
+	{
+		return runGui(player, playlist, &albums, onFolder);
+	}
+
+	if (!startPlayingSong(player, playlist)) return -1;
 
 	cout << "P=pause R=resume T=position +/- volume S=seek N=next B=previous M=move Q=quit" << endl;
-	
+
 	while (true)
 	{
 		if (_kbhit())
 		{
 			ch = _getch();
-			if (ch == 0 || ch == static_cast < char>(0xE0))
+			if (ch == 0 || ch == static_cast <char>(0xE0))
 			{
 				ch = _getch();
 				continue;
@@ -153,7 +171,7 @@ int main(int argc, char** argv)
 				}
 			}
 		}
-		if (player.hasTrack() &&player.endOfSong()) 
+		if (player.hasTrack() && player.endOfSong())
 		{
 			if (playlist.next())
 			{
@@ -165,9 +183,9 @@ int main(int argc, char** argv)
 				break;
 			}
 		}
-		
+
 		this_thread::sleep_for(chrono::milliseconds(100));
 	}
-	
+
 	return 0;
 }

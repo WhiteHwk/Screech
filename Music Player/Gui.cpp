@@ -1,4 +1,602 @@
-#include "Gui.h" 
+// Gui.cpp - Win32 window + DirectX 11 setup for Dear ImGui.
+// This is the standard boilerplate from ImGui's "example_win32_directx11".
+// The player's look and feel is in GuiUi.cpp.
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 
+#include "Gui.h"
+#include "GuiUi.h"
+#include "Cover.h"
+#include "AudioPlayer.h"
+#include "Playlist.h"
+#include "Album.h"
+
+#include <imgui.h>
+#include <imgui_impl_win32.h>
+#include <imgui_impl_dx11.h>
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <objbase.h>
+#include <shobjidl.h>   // IFileOpenDialog
+#include <shlobj.h>     // SHBrowseForFolderW (fallback)
+#include <tchar.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+// Defined in imgui_impl_win32.cpp (hidden behind an #if in the header)
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace
+{
+	// DirectX objects
+	ID3D11Device* g_device = nullptr;
+	ID3D11DeviceContext* g_context = nullptr;
+	IDXGISwapChain* g_swapChain = nullptr;
+	ID3D11RenderTargetView* g_renderTarget = nullptr;
+	bool                    g_occluded = false;
+	UINT                    g_resizeW = 0, g_resizeH = 0;
+
+	void CreateRenderTarget()
+	{
+		ID3D11Texture2D* backBuffer = nullptr;
+		g_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+		if (backBuffer)
+		{
+			g_device->CreateRenderTargetView(backBuffer, nullptr, &g_renderTarget);
+			backBuffer->Release();
+		}
+	}
+
+	void CleanupRenderTarget()
+	{
+		if (g_renderTarget) { g_renderTarget->Release(); g_renderTarget = nullptr; }
+	}
+
+	bool CreateDevice(HWND hWnd)
+	{
+		DXGI_SWAP_CHAIN_DESC sd = {};
+		sd.BufferCount = 2;
+		sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		sd.BufferDesc.RefreshRate.Numerator = 60;
+		sd.BufferDesc.RefreshRate.Denominator = 1;
+		sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+		sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		sd.OutputWindow = hWnd;
+		sd.SampleDesc.Count = 1;
+		sd.Windowed = TRUE;
+		sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+		const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+		D3D_FEATURE_LEVEL got;
+		UINT flags = 0;
+		HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+			levels, 2, D3D11_SDK_VERSION, &sd, &g_swapChain, &g_device, &got, &g_context);
+		if (hr == DXGI_ERROR_UNSUPPORTED) // no GPU: fall back to the software renderer
+			hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+				levels, 2, D3D11_SDK_VERSION, &sd, &g_swapChain, &g_device, &got, &g_context);
+		if (FAILED(hr)) return false;
+
+		CreateRenderTarget();
+		return true;
+	}
+
+	void CleanupDevice()
+	{
+		CleanupRenderTarget();
+		if (g_swapChain) { g_swapChain->Release(); g_swapChain = nullptr; }
+		if (g_context) { g_context->Release();   g_context = nullptr; }
+		if (g_device) { g_device->Release();    g_device = nullptr; }
+	}
+
+	LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+	{
+		if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+			return true;
+
+		switch (msg)
+		{
+		case WM_GETMINMAXINFO:
+		{
+			// Don't let the window get so small that the layout falls apart.
+			// (Values are in pixels; scaled by the monitor's DPI.)
+			float dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(hWnd);
+			MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lParam);
+			mm->ptMinTrackSize.x = static_cast<LONG>(900 * dpi);
+			mm->ptMinTrackSize.y = static_cast<LONG>(620 * dpi);
+			return 0;
+		}
+		case WM_SIZE:
+			if (wParam == SIZE_MINIMIZED) return 0;
+			g_resizeW = LOWORD(lParam);
+			g_resizeH = HIWORD(lParam);
+			return 0;
+		case WM_SYSCOMMAND:
+			if ((wParam & 0xfff0) == SC_KEYMENU) return 0; // disable the Alt menu
+			break;
+		case WM_DESTROY:
+			::PostQuitMessage(0);
+			return 0;
+		}
+		return ::DefWindowProcW(hWnd, msg, wParam, lParam);
+	}
+
+	// Full path of a font in C:\Windows\Fonts, or "" if it isn't there.
+	std::string WindowsFont(const char* file)
+	{
+		char dir[MAX_PATH] = {};
+		UINT n = ::GetWindowsDirectoryA(dir, MAX_PATH);
+		if (n == 0 || n >= MAX_PATH) return "";
+		return std::string(dir) + "\\Fonts\\" + file;
+	}
+
+	// The standard Windows "pick a folder" dialog. Returns an empty path if the user cancels.
+	// This runs on its own thread (see FolderPicker below), never on the thread that draws the window.
+	std::filesystem::path PickFolder(HWND owner)
+	{
+		std::filesystem::path result;
+		const HRESULT init = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+		IFileOpenDialog* dialog = nullptr;
+		if (SUCCEEDED(::CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) && dialog)
+		{
+			DWORD options = 0;
+			dialog->GetOptions(&options);
+			dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+			dialog->SetTitle(L"Choose the folder with your music");
+
+			if (SUCCEEDED(dialog->Show(owner)))   // blocks this helper thread until the user picks or cancels
+			{
+				IShellItem* item = nullptr;
+				if (SUCCEEDED(dialog->GetResult(&item)) && item)
+				{
+					PWSTR path = nullptr;
+					if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
+					{
+						result = path;
+						::CoTaskMemFree(path);
+					}
+					item->Release();
+				}
+			}
+			dialog->Release();
+		}
+		else
+		{
+			// Fallback: the older folder dialog, in case the modern one cannot be created
+			wchar_t name[MAX_PATH] = {};
+			BROWSEINFOW bi = {};
+			bi.hwndOwner = owner;
+			bi.pszDisplayName = name;
+			bi.lpszTitle = L"Choose the folder with your music";
+			bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+			if (PIDLIST_ABSOLUTE pidl = ::SHBrowseForFolderW(&bi))
+			{
+				wchar_t path[MAX_PATH] = {};
+				if (::SHGetPathFromIDListW(pidl, path)) result = path;
+				::CoTaskMemFree(pidl);
+			}
+		}
+
+		if (SUCCEEDED(init)) ::CoUninitialize();
+		return result;
+	}
+
+	// Opens the dialog on a helper thread so the main window keeps running (no "Not Responding").
+	class FolderPicker
+	{
+	public:
+		bool start(HWND owner)
+		{
+			if (busy_) return false;
+			if (worker_.joinable()) worker_.join();
+			busy_ = true;
+			ready_ = false;
+			worker_ = std::thread([this, owner]
+				{
+					std::filesystem::path p = PickFolder(owner);
+					{
+						std::lock_guard<std::mutex> lock(m_);
+						result_ = std::move(p);
+					}
+					ready_ = true;
+				});
+			return true;
+		}
+
+		// True once the user has picked or cancelled; 'out' is empty when they cancelled.
+		bool poll(std::filesystem::path& out)
+		{
+			if (!busy_ || !ready_) return false;
+			if (worker_.joinable()) worker_.join();
+			{
+				std::lock_guard<std::mutex> lock(m_);
+				out = std::move(result_);
+				result_.clear();
+			}
+			busy_ = false;
+			ready_ = false;
+			return true;
+		}
+
+		void shutdown() { if (worker_.joinable()) worker_.join(); }
+
+	private:
+		std::thread worker_;
+		std::atomic<bool> ready_{ false };
+		bool busy_ = false;   // only touched by the main thread
+		std::mutex m_;
+		std::filesystem::path result_;
+	};
+}
+
+namespace
+{
+	// Loads cover art on a background thread (so the window never stutters), then turns it into
+	// DirectX textures on the main thread. The UI asks for a file's cover every frame; the first
+	// time it asks, the work is queued and "not ready" is returned. A few frames later it is ready.
+	class CoverTextures : public CoverProvider
+	{
+	public:
+		explicit CoverTextures(ID3D11Device* device) : device_(device)
+		{
+			worker_ = std::thread([this] { workerLoop(); });
+		}
+		~CoverTextures() override { shutdown(); }
+
+		// UI thread
+		bool get(const std::filesystem::path& file, CoverImage& out) override
+		{
+			const Key key = file.native();
+			auto it = entries_.find(key);
+			if (it == entries_.end())
+			{
+				entries_[key].lastUsed = frame_;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					queue_.push_back(file);
+				}
+				wake_.notify_one();
+				return false;
+			}
+			Entry& e = it->second;
+			e.lastUsed = frame_;
+			if (e.state != State::Ready) return false;
+			out = e.image;
+			return true;
+		}
+
+		// UI thread: has this file been tried and found to have no cover?
+		bool failed(const std::filesystem::path& file) override
+		{
+			const auto it = entries_.find(file.native());
+			return it != entries_.end() && it->second.state == State::None;
+		}
+
+		// UI thread: call once per frame before ImGui::NewFrame().
+		void pump()
+		{
+			++frame_;
+
+			// make textures from finished pictures (a couple per frame keeps scrolling smooth)
+			for (int n = 0; n < 2; ++n)
+			{
+				Finished f;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					if (finished_.empty()) break;
+					f = std::move(finished_.front());
+					finished_.pop_front();
+				}
+				auto it = entries_.find(f.key);
+				if (it == entries_.end()) continue;
+				Entry& e = it->second;
+				ID3D11ShaderResourceView* srv = f.ok ? upload(f.pixels) : nullptr;
+				if (!srv) { e.state = State::None; continue; }
+
+				e.state = State::Ready;
+				e.srv = srv;
+				e.image.texture = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srv));
+				// not square? show the middle square part
+				const float w = static_cast<float>(f.pixels.width), h = static_cast<float>(f.pixels.height);
+				if (w > h) { const float m = (1.0f - h / w) * 0.5f; e.image.u0 = m; e.image.u1 = 1.0f - m; }
+				else if (h > w) { const float m = (1.0f - w / h) * 0.5f; e.image.v0 = m; e.image.v1 = 1.0f - m; }
+				e.image.color = IM_COL32(f.pixels.avgR, f.pixels.avgG, f.pixels.avgB, 255);
+			}
+
+			evictOld();
+		}
+
+		void shutdown()
+		{
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				stop_ = true;
+			}
+			wake_.notify_all();
+			if (worker_.joinable()) worker_.join();
+			for (auto& kv : entries_)
+				if (kv.second.srv) { kv.second.srv->Release(); kv.second.srv = nullptr; }
+			entries_.clear();
+		}
+
+	private:
+		using Key = std::filesystem::path::string_type;
+		enum class State { Loading, Ready, None };   // None = this file has no (readable) cover
+		struct Entry
+		{
+			State state = State::Loading;
+			ID3D11ShaderResourceView* srv = nullptr;
+			CoverImage image;
+			uint64_t lastUsed = 0;
+		};
+		struct Finished
+		{
+			Key key;
+			bool ok = false;
+			CoverPixels pixels;
+		};
+
+		static constexpr size_t kMaxTextures = 96;   // keep this many covers on the GPU at most
+
+		void workerLoop()
+		{
+			for (;;)
+			{
+				std::filesystem::path file;
+				{
+					std::unique_lock<std::mutex> lock(mutex_);
+					wake_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+					if (stop_) return;
+					file = std::move(queue_.back());   // newest request first: that's what is on screen now
+					queue_.pop_back();
+				}
+
+				Finished f;
+				f.key = file.native();
+				try { f.ok = loadCoverPixels(file, 768, f.pixels); }
+				catch (...) { f.ok = false; }
+
+				std::lock_guard<std::mutex> lock(mutex_);
+				finished_.push_back(std::move(f));
+			}
+		}
+
+		// Builds the picture plus all its smaller versions (mipmaps) so it stays smooth when drawn small.
+		ID3D11ShaderResourceView* upload(const CoverPixels& px)
+		{
+			std::vector<std::vector<unsigned char>> levels;
+			std::vector<int> widths, heights;
+			levels.push_back(px.rgba);
+			widths.push_back(px.width);
+			heights.push_back(px.height);
+
+			while (widths.back() > 1 || heights.back() > 1)
+			{
+				const int w = widths.back(), h = heights.back();
+				const int nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+				const std::vector<unsigned char>& src = levels.back();
+				std::vector<unsigned char> next(static_cast<size_t>(nw) * nh * 4);
+				for (int y = 0; y < nh; ++y)
+				{
+					for (int x = 0; x < nw; ++x)
+					{
+						unsigned sum[4] = { 0, 0, 0, 0 };
+						for (int dy = 0; dy < 2; ++dy)
+						{
+							for (int dx = 0; dx < 2; ++dx)
+							{
+								const int sx = std::min(w - 1, x * 2 + dx), sy = std::min(h - 1, y * 2 + dy);
+								const unsigned char* p = &src[(static_cast<size_t>(sy) * w + sx) * 4];
+								for (int c = 0; c < 4; ++c) sum[c] += p[c];
+							}
+						}
+						for (int c = 0; c < 4; ++c) next[(static_cast<size_t>(y) * nw + x) * 4 + c] = static_cast<unsigned char>(sum[c] / 4);
+					}
+				}
+				levels.push_back(std::move(next));
+				widths.push_back(nw);
+				heights.push_back(nh);
+			}
+
+			std::vector<D3D11_SUBRESOURCE_DATA> init(levels.size());
+			for (size_t i = 0; i < levels.size(); ++i)
+			{
+				init[i].pSysMem = levels[i].data();
+				init[i].SysMemPitch = static_cast<UINT>(widths[i] * 4);
+			}
+
+			D3D11_TEXTURE2D_DESC desc = {};
+			desc.Width = static_cast<UINT>(px.width);
+			desc.Height = static_cast<UINT>(px.height);
+			desc.MipLevels = static_cast<UINT>(levels.size());
+			desc.ArraySize = 1;
+			desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_IMMUTABLE;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+			ID3D11Texture2D* texture = nullptr;
+			if (FAILED(device_->CreateTexture2D(&desc, init.data(), &texture)) || !texture) return nullptr;
+			ID3D11ShaderResourceView* srv = nullptr;
+			device_->CreateShaderResourceView(texture, nullptr, &srv);
+			texture->Release();
+			return srv;
+		}
+
+		// If too many covers are loaded, drop the ones not drawn for a while.
+		void evictOld()
+		{
+			size_t ready = 0;
+			for (const auto& kv : entries_) if (kv.second.state == State::Ready) ++ready;
+			if (ready <= kMaxTextures) return;
+
+			std::vector<std::pair<uint64_t, Key>> candidates;
+			for (const auto& kv : entries_)
+				if (kv.second.state == State::Ready && kv.second.lastUsed + 2 < frame_)   // not used in the last frames
+					candidates.emplace_back(kv.second.lastUsed, kv.first);
+			std::sort(candidates.begin(), candidates.end());
+
+			for (const auto& c : candidates)
+			{
+				if (ready <= kMaxTextures) break;
+				auto it = entries_.find(c.second);
+				if (it->second.srv) it->second.srv->Release();
+				entries_.erase(it);   // asked for again later = loaded again
+				--ready;
+			}
+		}
+
+		ID3D11Device* device_;
+		uint64_t frame_ = 0;
+		std::unordered_map<Key, Entry> entries_;   // UI thread only
+
+		std::mutex mutex_;                         // guards everything below
+		std::condition_variable wake_;
+		std::deque<std::filesystem::path> queue_;
+		std::deque<Finished> finished_;
+		bool stop_ = false;
+		std::thread worker_;
+	};
+}
+
+int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums, FolderHandler onFolder)
+{
+	ImGui_ImplWin32_EnableDpiAwareness();
+	float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
+
+	WNDCLASSEXW wc = {};
+	wc.cbSize = sizeof(wc);
+	wc.style = CS_CLASSDC;
+	wc.lpfnWndProc = WndProc;
+	wc.hInstance = ::GetModuleHandleW(nullptr);
+	wc.hCursor = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // 32512 = IDC_ARROW
+	wc.lpszClassName = L"MusicPlayerWindow";
+	::RegisterClassExW(&wc);
+
+	HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Music Player", WS_OVERLAPPEDWINDOW,
+		100, 100, static_cast<int>(1280 * dpi), static_cast<int>(800 * dpi),
+		nullptr, nullptr, wc.hInstance, nullptr);
+
+	if (!CreateDevice(hwnd))
+	{
+		CleanupDevice();
+		::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+		return 1;
+	}
+
+	::ShowWindow(hwnd, SW_SHOWDEFAULT);
+	::UpdateWindow(hwnd);
+
+	IMGUI_CHECKVERSION();
+	ImGui::CreateContext();
+	ImGuiIO& io = ImGui::GetIO();
+	io.IniFilename = nullptr;                 // don't write imgui.ini next to the exe
+	ImGui::StyleColorsLight();
+
+	ImGui_ImplWin32_Init(hwnd);
+	ImGui_ImplDX11_Init(g_device, g_context);
+
+	// Fonts: these ship with Windows. Any that are missing fall back to ImGui's built-in font.
+	UiFontFiles files;
+	files.regular = WindowsFont("segoeui.ttf");
+	files.bold = WindowsFont("segoeuib.ttf");
+	files.black = WindowsFont("seguibl.ttf");
+	files.mono = WindowsFont("consola.ttf");
+	files.indic = WindowsFont("Nirmala.ttf");   // Devanagari etc. (Hindi song names)
+	UiFonts fonts;
+	LoadUiFonts(fonts, dpi, files);
+
+	CoverTextures covers(g_device);
+
+	PlayerUi ui(player, playlist);
+	ui.setFonts(fonts, dpi);
+	ui.setCoverProvider(&covers);
+	ui.setAlbums(albums);
+	ui.setFolderHandler(std::move(onFolder));
+
+	FolderPicker picker;
+	const float clear[4] = { 0.96f, 0.95f, 0.99f, 1.0f };
+	bool done = false;
+	while (!done)
+	{
+		MSG msg;
+		while (::PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE))
+		{
+			::TranslateMessage(&msg);
+			::DispatchMessageW(&msg);
+			if (msg.message == WM_QUIT) done = true;
+		}
+		if (done) break;
+
+		// Keep the music going even when nothing is being drawn (window minimised or hidden):
+		// this is what starts the next song when the current one ends.
+		ui.update();
+
+		// Don't burn CPU while the window is hidden or minimised
+		if (g_occluded && g_swapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED)
+		{
+			::Sleep(10);
+			continue;
+		}
+		g_occluded = false;
+
+		if (g_resizeW != 0 && g_resizeH != 0)
+		{
+			CleanupRenderTarget();
+			g_swapChain->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
+			g_resizeW = g_resizeH = 0;
+			CreateRenderTarget();
+		}
+
+		covers.pump();   // turn finished cover pictures into textures
+
+		ImGui_ImplDX11_NewFrame();
+		ImGui_ImplWin32_NewFrame();
+		ImGui::NewFrame();
+
+		ui.draw();
+
+		ImGui::Render();
+		g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
+		g_context->ClearRenderTargetView(g_renderTarget, clear);
+		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+		HRESULT hr = g_swapChain->Present(1, 0);   // 1 = wait for vsync
+		g_occluded = (hr == DXGI_STATUS_OCCLUDED);
+
+		// "Choose folder..." was clicked: the system dialog must open between frames, not during one
+		if (ui.takeFolderRequest()) picker.start(hwnd);
+
+		// the dialog runs on its own thread; when it is closed, load the folder it returned
+		std::filesystem::path folder;
+		if (picker.poll(folder) && !folder.empty()) ui.folderChosen(folder);
+	}
+
+	picker.shutdown();
+	covers.shutdown();   // stop the loader thread and free the textures before the device goes away
+	ImGui_ImplDX11_Shutdown();
+	ImGui_ImplWin32_Shutdown();
+	ImGui::DestroyContext();
+
+	CleanupDevice();
+	::DestroyWindow(hwnd);
+	::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	return 0;
+}

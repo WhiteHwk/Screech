@@ -32,4 +32,5 @@ public:
 	float getVolume() const { return volume; }
 	bool endOfSong();
 	bool hasTrack() const { return soundLoaded; };
+	bool isPlaying() const { return soundLoaded && ma_sound_is_playing(&sound) != 0; }
 };

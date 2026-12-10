@@ -1,13 +1,14 @@
 #pragma once
+// Gui.h - opens the player window. All the drawing lives in GuiUi.cpp.
 
-#include "AudioPlayer.h"
-#include "Playlist.h"
-#include <imgui.h>
-#include <imgui_impl_win32.h>
-#include <imgui_impl_dx11.h>
+#include <vector>
 
-#include <d3d11.h> 
-#include <tchar.h>
+#include "GuiUi.h"   // FolderHandler
+class AudioPlayer;
+class Playlist;
+struct Album;
 
-
-int runGui(AudioPlayer& player, Playlist& playlist);
+// Opens the window and runs until it is closed. Returns 0 on success.
+// `albums` is optional; if given it must stay alive (and be kept up to date) while the window is open.
+// `onFolder` is optional; it is called after the user picks a folder from the three-dot menu (see GuiUi.h).
+int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums = nullptr, FolderHandler onFolder = nullptr);

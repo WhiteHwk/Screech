@@ -9,4 +9,8 @@ struct Track
 	std::string artist;
 	std::string album;
 	float duration = 0.0f;
+	std::string albumArtist;
+	int trackNumber = 0;
+	int discNumber = 0;
+	int year = 0;
 };
