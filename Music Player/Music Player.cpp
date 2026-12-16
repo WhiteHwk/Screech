@@ -42,33 +42,70 @@ int main(int argc, char** argv)
 	Playlist playlist;
 	char ch;
 	float pos = 0;
+	Settings settings = loadSettings();
+	player.setVolume(settings.volume);
 
-	int songCount = scanFolder("C:/Users/h/source/repos/Music Player/Songs", playlist);
-	if (songCount == -1)
-	{
-		cout << "Error occurred while scanning folder." << endl;
-		return -1;
-	}
-	else if (songCount == 0)
-	{
-		cout << "No songs found in the directory." << endl;
-		return -1;
-	}
-	std::vector<Album> albums = buildAlbums(playlist);
+	std::filesystem::path startFolder = defaultMusicFolder();
+	if (!settings.lastFolder.empty() && std::filesystem::is_directory(settings.lastFolder))
+		startFolder = settings.lastFolder;
 
-	auto onFolder = [&](const std::filesystem::path& folder) -> int
+	bool useConsole = (argc > 1 && string(argv[1]) == "--console");
+	std::vector<Album> albums;
+
+	if (useConsole)
 	{
+		int songCount = scanFolder(startFolder, playlist);
+		if (songCount <= 0)
+		{
+			cout << "No songs found in the directory." << endl;
+			return -1;
+		}
+		albums = buildAlbums(playlist);
+	}
+
+	LibraryLoader loader;                       // a variable in main, before runGui
+	std::filesystem::path pendingFolder;        // remembers which folder is being loaded
+
+	FolderLoader folderLoader;
+
+	folderLoader.start = [&](const std::filesystem::path& folder)
+	{
+		pendingFolder = folder;
+		loader.start(folder);                   // returns immediately
+	};
+
+	folderLoader.poll = [&](int& scanned) -> int
+	{
+		if (!loader.finished())                 // still scanning
+		{
+			scanned = loader.scanned();
+			return -2;
+		}
 		Playlist fresh;
-		int count = scanFolder(folder, fresh);
-		if (count < 0) return -1;
+		int count = loader.result(fresh);
+		if (count < 0) return -1;               // failed or cancelled: keep the old library
 		playlist = fresh;
 		albums = buildAlbums(playlist);
+		if (count > 0) settings.lastFolder = pendingFolder;
 		return count;
 	};
-	bool useConsole = (argc > 1 && string(argv[1]) == "--console");
+
 	if (!useConsole)
 	{
-		return runGui(player, playlist, &albums, onFolder);
+		GuiSettings gs;
+		gs.dark = settings.dark;
+		gs.volume = settings.volume;
+		auto search = [&](const std::string& query)
+		{
+			return searchTracks(playlist, query);
+		};
+
+		int gui = runGui(player, playlist, &albums, folderLoader, &gs, startFolder,search);
+		
+		settings.dark = gs.dark;
+		settings.volume = gs.volume;
+		saveSettings(settings);
+		return gui;
 	}
 
 	if (!startPlayingSong(player, playlist)) return -1;

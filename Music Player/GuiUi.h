@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,7 +21,25 @@ class Playlist;
 // Loads a music folder. The window calls it (on the UI thread, between frames) after the user picks a
 // folder. The back end replaces the playlist and the albums with the songs found in `folder` and returns
 // how many songs it found, or -1 if it could not read the folder (then it must leave everything as it was).
-using FolderHandler = std::function<int(const std::filesystem::path& folder)>;
+// Search: gets the text typed in the search box and returns the numbers of the matching tracks
+// (indexes into the Playlist). An empty result means "nothing matched".
+using SearchFn = std::function<std::vector<int>(const std::string& query)>;
+
+// Loads a music folder in the background. The window calls start() once and then poll() on every pass
+// of its main loop until poll() stops returning -2.
+struct FolderLoader
+{
+	// begin loading this folder; must return immediately (the scan runs on another thread)
+	std::function<void(const std::filesystem::path& folder)> start;
+	// -2 = still working (set `scanned` to the number of songs found so far)
+	// otherwise the load is over and the NEW library is already in place:
+	//   -1 = the folder could not be read (the old library must be left untouched)
+	//    0 = no songs found (the library is now empty)
+	//   N>0 = N songs loaded
+	std::function<int(int& scanned)> poll;
+
+	explicit operator bool() const { return static_cast<bool>(start) && static_cast<bool>(poll); }
+};
 
 // A font together with the pixel size it was loaded at.
 struct UiFont
@@ -80,7 +99,7 @@ public:
 	// Albums, built by the back end. The vector must outlive this object; the window reads it every
 	// frame. Each Album::trackIds entry is an index into the Playlist. Without albums (nullptr or empty)
 	// the wall simply shows songs, as before.
-	void setAlbums(const std::vector<Album>* albums) { albums_ = albums; }
+	void setAlbums(const std::vector<Album>* albums) { albums_ = albums; refreshSearch(); }
 	// Call after the library was rescanned or re-sorted (the old track indexes are no longer valid).
 	void libraryChanged();
 	// Opens an album's page on the wall (-1 closes it).
@@ -89,7 +108,11 @@ public:
 	void showAlbumsOnWall(bool albums) { wallAlbums_ = albums; wallTarget_ = 0.0f; snapScroll_ = true; lastWallIndex_ = -2; }
 
 	// The "choose folder" menu item needs this; without it the item is greyed out.
-	void setFolderHandler(FolderHandler handler) { onFolder_ = std::move(handler); }
+	void setFolderLoader(FolderLoader loader) { loader_ = std::move(loader); }
+
+	// Optional: lets the user filter the songs and albums with the search box in the top bar.
+	void setSearch(SearchFn search) { search_ = std::move(search); refreshSearch(); }
+	void setSearchText(const std::string& text);   // opens the search box with this text (also handy for tests)
 	// The window code (Gui.cpp) asks every frame: did the user click "Choose folder"? If so it opens the
 	// system folder dialog (that cannot happen in the middle of a frame) and hands the result to folderChosen.
 	bool takeFolderRequest() { const bool r = folderRequested_; folderRequested_ = false; return r; }
@@ -106,6 +129,9 @@ public:
 
 	// Call once per frame, between ImGui::NewFrame() and ImGui::Render().
 	void draw();
+
+	// Text for the window's title bar: the current song, or "Music Player" when nothing is loaded.
+	std::string windowTitle() const;
 
 private:
 	struct Layout
@@ -125,12 +151,22 @@ private:
 	void playIndex(int index);
 	void togglePlay();
 	void step(int direction);
+	bool goNext();                                      // next song honouring shuffle / repeat; false if there is none
+	int pickNext(int direction);                        // which track step() / auto-advance would play (-1 = none)
+	int randomTrack();                                  // shuffle: a random track of the current scope, not played recently
+	bool canStep(int direction) const;                  // are the previous / next buttons usable?
+	void pushHistory(int index);
+	void toggleShuffle();
+	void cycleRepeat();
+	void prefetchCovers();                              // asks for the covers of the current, next and previous song early
+	int lastPrefetch_ = -2;
 	int nextIndex(int direction) const;                 // next track to play, or -1 at the end of the queue
 	void playAlbum(int albumIndex, int startPos);
 	void clearQueue();
 	bool hasAlbums() const { return albums_ && !albums_->empty(); }
 	void albumTracks(int albumIndex, std::vector<int>& out) const;   // the album's valid track indexes
 	void updateAutoAdvance();
+	void pollFolderLoad();            // finishes a background folder load when it is ready
 	void handleShortcuts();
 	void showToast(const std::string& text, bool error = true);
 	bool windowHot() const;   // is the mouse over our window and no menu open on top of it?
@@ -150,6 +186,11 @@ private:
 	void drawAlbumCover(ImDrawList* dl, ImVec2 p, float size, const Album& a, bool withLabels) const;
 	void drawMiniPlayer(ImDrawList* dl, const Track* cur);
 	void drawToast(ImDrawList* dl);
+	void drawSearch(ImDrawList* dl, float rightX, float leftLimit, float y0);
+	void openSearch();
+	void closeSearch();
+	void refreshSearch();
+	void drawLoading(ImDrawList* dl);
 	void drawCover(ImDrawList* dl, ImVec2 p, float size, const Track& t, bool withLabels) const;
 
 	AudioPlayer& player_;
@@ -166,6 +207,10 @@ private:
 	bool detailShowArtist_ = false;   // album page: show an artist column (compilations)
 	float detailScroll_ = 0.0f, detailTarget_ = 0.0f;
 	std::vector<int> queue_;          // tracks of the album being played (empty = all songs)
+	bool shuffle_ = false;
+	int repeat_ = 0;                  // 0 = off, 1 = repeat all, 2 = repeat the current song
+	std::vector<int> history_;        // songs played while shuffling (so "previous" can go back)
+	std::mt19937 rng_{ std::random_device{}() };
 	int queueAlbum_ = -1;
 	std::vector<int> shelfItems_;     // track indexes shown on the shelf this frame
 	bool dark_ = false;
@@ -190,7 +235,18 @@ private:
 	bool seekDrag_ = false;
 	float seekFrac_ = 0.0f;
 
-	FolderHandler onFolder_;
+	SearchFn search_;
+	char searchBuf_[128] = {};        // what is typed in the search box
+	bool searchOpen_ = false;
+	bool focusSearch_ = false;        // put the cursor in the box on the next frame
+	bool searchActive_ = false;       // the box contains something: the wall and the shelf are filtered
+	std::vector<int> hitTracks_;      // tracks that match
+	std::vector<char> hitFlag_;       // hitFlag_[track] == 1 if it matches
+	std::vector<int> hitAlbums_;      // albums that have at least one matching track
+	std::vector<int> wallItems_;      // what the wall shows this frame (track or album numbers)
+	FolderLoader loader_;
+	bool loading_ = false;            // a folder is being scanned in the background
+	int loadScanned_ = 0;             // songs found so far, for the "Loading..." pill
 	bool menuOpen_ = false;          // the three-dot menu
 	bool folderRequested_ = false;
 	bool toastError_ = true;

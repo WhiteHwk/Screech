@@ -323,6 +323,15 @@ namespace
 			c.glow = Mix(base, kWhite, 0.60f);
 			return c;
 		}
+		// cover still decoding in the background: neutral colours (not the generated ones, they would flash)
+		if (provider && !t.filePath.empty() && !provider->failed(t.filePath))
+		{
+			CoverColors c;
+			c.dark = IM_COL32(34, 34, 44, 255);
+			c.light = IM_COL32(120, 120, 134, 255);
+			c.glow = IM_COL32(200, 200, 210, 255);
+			return c;
+		}
 		return CoverPalette(TrackKey(t));
 	}
 
@@ -478,10 +487,102 @@ int PlayerUi::nextIndex(int direction) const
 	return (cur >= 0 && next >= 0 && next < playlist_.size()) ? next : -1;
 }
 
+namespace { constexpr int kRepeatOff = 0, kRepeatAll = 1, kRepeatOne = 2; }
+
+void PlayerUi::pushHistory(int index)
+{
+	if (index < 0) return;
+	history_.push_back(index);
+	if (history_.size() > 256) history_.erase(history_.begin());
+}
+
+// Shuffle: a random song from what is being played (the album, or the whole library), skipping the
+// current one and the ones heard most recently.
+int PlayerUi::randomTrack()
+{
+	std::vector<int> pool;
+	if (!queue_.empty())
+		pool = queue_;
+	else
+		for (int i = 0; i < playlist_.size(); ++i) pool.push_back(i);
+
+	const int cur = playlist_.currentIndex();
+	const size_t recent = std::min(history_.size(), pool.size() / 2);
+	std::vector<int> ok;
+	for (int id : pool)
+	{
+		bool skip = id == cur;
+		for (size_t k = 0; !skip && k < recent; ++k)
+			if (history_[history_.size() - 1 - k] == id) skip = true;
+		if (!skip) ok.push_back(id);
+	}
+	if (ok.empty())
+		for (int id : pool) if (id != cur) ok.push_back(id);
+	if (ok.empty()) return -1;
+	return ok[rng_() % ok.size()];
+}
+
+int PlayerUi::pickNext(int direction)
+{
+	const bool wrap = repeat_ == kRepeatAll;
+	const int first = queue_.empty() ? 0 : queue_.front();
+	const int last = queue_.empty() ? playlist_.size() - 1 : queue_.back();
+	if (direction > 0)
+	{
+		if (shuffle_) return randomTrack();
+		int next = nextIndex(+1);
+		if (next < 0 && wrap && playlist_.size() > 0) next = first;
+		return next;
+	}
+	if (shuffle_)
+	{
+		if (!history_.empty())
+		{
+			const int back = history_.back();
+			history_.pop_back();
+			return back;
+		}
+		return randomTrack();
+	}
+	int prev = nextIndex(-1);
+	if (prev < 0 && wrap && playlist_.size() > 0) prev = last;
+	return prev;
+}
+
+bool PlayerUi::goNext()
+{
+	const int cur = playlist_.currentIndex();
+	const int next = pickNext(+1);
+	if (next < 0) return false;
+	if (shuffle_) pushHistory(cur);
+	playIndex(next);
+	return true;
+}
+
+bool PlayerUi::canStep(int direction) const
+{
+	const int n = queue_.empty() ? playlist_.size() : static_cast<int>(queue_.size());
+	if (n <= 0) return false;
+	if (shuffle_) return direction > 0 ? n > 1 : (!history_.empty() || n > 1);
+	return nextIndex(direction) >= 0 || repeat_ == kRepeatAll;
+}
+
 void PlayerUi::step(int direction)
 {
-	const int next = nextIndex(direction);
-	if (next >= 0) playIndex(next);
+	if (direction > 0)
+	{
+		goNext();
+		return;
+	}
+	const int prev = pickNext(-1);
+	if (prev >= 0) playIndex(prev);
+}
+
+std::string PlayerUi::windowTitle() const
+{
+	const Track* t = playlist_.at(playlist_.currentIndex());
+	if (!t || !player_.hasTrack() || t->title.empty()) return "Screech";
+	return t->artist.empty() ? t->title : t->title + " - " + t->artist;
 }
 
 void PlayerUi::albumTracks(int albumIndex, std::vector<int>& out) const
@@ -521,11 +622,141 @@ void PlayerUi::clearQueue()
 
 void PlayerUi::libraryChanged()
 {
+	lastPrefetch_ = -2;
+	history_.clear();
 	clearQueue();
 	openAlbum_ = -1;
 	wallTarget_ = wallScroll_ = 0.0f;
 	snapScroll_ = true;
 	lastWallIndex_ = -2;
+	refreshSearch();       // the typed text stays; what it matches is new
+}
+
+// ---- search --------------------------------------------------------------------------
+
+void PlayerUi::openSearch()
+{
+	if (!search_) return;
+	searchOpen_ = true;
+	focusSearch_ = true;
+}
+
+void PlayerUi::closeSearch()
+{
+	searchOpen_ = false;
+	searchBuf_[0] = '\0';
+	refreshSearch();
+}
+
+void PlayerUi::setSearchText(const std::string& text)
+{
+	std::snprintf(searchBuf_, sizeof searchBuf_, "%s", text.c_str());
+	searchOpen_ = true;
+	refreshSearch();
+}
+
+// Asks the backend what matches the typed text and remembers the answer for the wall and the shelf.
+void PlayerUi::refreshSearch()
+{
+	hitTracks_.clear();
+	hitAlbums_.clear();
+	hitFlag_.clear();
+	searchActive_ = false;
+	if (!search_) return;
+	const std::string q = searchBuf_;
+	if (q.find_first_not_of(" \t") == std::string::npos) return;   // nothing typed: show everything
+
+	searchActive_ = true;
+	hitTracks_ = search_(q);
+	hitFlag_.assign(static_cast<size_t>(std::max(0, playlist_.size())), 0);
+	for (int id : hitTracks_)
+		if (id >= 0 && id < static_cast<int>(hitFlag_.size())) hitFlag_[id] = 1;
+	if (hasAlbums())
+		for (int ai = 0; ai < static_cast<int>(albums_->size()); ++ai)
+			for (int id : (*albums_)[ai].trackIds)
+				if (id >= 0 && id < static_cast<int>(hitFlag_.size()) && hitFlag_[id])
+				{
+					hitAlbums_.push_back(ai);
+					break;
+				}
+
+	wallTarget_ = wallScroll_ = 0.0f;   // start from the top of the results
+	snapScroll_ = true;
+	lastWallIndex_ = lastShelfIndex_ = -2;
+}
+
+// The search box: a magnifier button that opens a rounded text field to the left of the clock.
+void PlayerUi::drawSearch(ImDrawList* dl, float rightX, float leftLimit, float y0)
+{
+	if (!search_) return;
+	const float s = s_;
+	const float h = 28.0f * s;
+
+	auto magnifier = [&](float cx, float cy, ImU32 col)
+		{
+			const float r = 5.2f * s;
+			dl->AddCircle(ImVec2(cx, cy), r, col, 24, 1.7f * s);
+			dl->AddLine(ImVec2(cx + r * 0.72f, cy + r * 0.72f), ImVec2(cx + r * 1.65f, cy + r * 1.65f), col, 1.9f * s);
+		};
+
+	if (!searchOpen_)
+	{
+		const float x = rightX - h;
+		ImGui::SetCursorScreenPos(ImVec2(x, y0));
+		if (ImGui::InvisibleButton("##searchopen", ImVec2(h, h))) openSearch();
+		const bool hov = ImGui::IsItemHovered();
+		if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		if (hov) dl->AddRectFilled(ImVec2(x, y0), ImVec2(x + h, y0 + h), Fade(P.ink, 0.06f), h * 0.5f);
+		magnifier(x + h * 0.44f, y0 + h * 0.44f, hov ? P.ink : Fade(P.ink, 0.72f));
+		return;
+	}
+
+	const float w = Clampf(rightX - leftLimit, 120.0f * s, 230.0f * s);
+	const float x = rightX - w;
+	dl->AddRectFilled(ImVec2(x, y0), ImVec2(x + w, y0 + h), Fade(P.ink, 0.06f), h * 0.5f);
+	dl->AddRect(ImVec2(x, y0), ImVec2(x + w, y0 + h), Fade(P.ink, 0.38f), h * 0.5f, 0, 1.0f);
+	magnifier(x + 15.0f * s, y0 + h * 0.44f, Fade(P.ink, 0.8f));
+
+	// the text field itself (transparent: the rounded pill above is its background)
+	const float padY = 4.0f * s;
+	const float fieldH = F_.mono.size + 2.0f * padY;
+	const float fx = x + 32.0f * s;
+	const float fw = w - 32.0f * s - h;
+	ImGui::SetCursorScreenPos(ImVec2(fx, y0 + (h - fieldH) * 0.5f));
+	ImGui::SetNextItemWidth(fw);
+	if (focusSearch_)
+	{
+		ImGui::SetKeyboardFocusHere();
+		focusSearch_ = false;
+	}
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+	ImGui::PushStyleColor(ImGuiCol_Text, P.ink);
+	ImGui::PushStyleColor(ImGuiCol_TextDisabled, Fade(P.ink, 0.45f));
+	ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Fade(P.ink, 0.22f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, padY));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+#if IMGUI_VERSION_NUM >= 19200
+	ImGui::PushFont(F_.mono.font, F_.mono.size);
+#else
+	ImGui::PushFont(F_.mono.font);
+#endif
+	const bool changed = ImGui::InputTextWithHint("##searchtext", "SEARCH", searchBuf_, sizeof searchBuf_);
+	ImGui::PopFont();
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(4);
+	if (changed) refreshSearch();
+
+	// the cross on the right clears the text and closes the box
+	const float cx0 = x + w - h;
+	ImGui::SetCursorScreenPos(ImVec2(cx0, y0));
+	if (ImGui::InvisibleButton("##searchclose", ImVec2(h, h))) closeSearch();
+	const bool xHov = ImGui::IsItemHovered();
+	if (xHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	const ImVec2 c(cx0 + h * 0.5f, y0 + h * 0.5f);
+	const float k = 3.6f * s;
+	const ImU32 xc = xHov ? P.ink : Fade(P.ink, 0.65f);
+	dl->AddLine(ImVec2(c.x - k, c.y - k), ImVec2(c.x + k, c.y + k), xc, 1.6f * s);
+	dl->AddLine(ImVec2(c.x - k, c.y + k), ImVec2(c.x + k, c.y - k), xc, 1.6f * s);
 }
 
 void PlayerUi::openAlbum(int index)
@@ -555,10 +786,9 @@ void PlayerUi::updateAutoAdvance()
 	if (!player_.hasTrack() || ended_) return;
 	if (player_.endOfSong())
 	{
-		const int next = nextIndex(+1);
-		if (next >= 0)
-			playIndex(next);
-		else
+		if (repeat_ == kRepeatOne && playlist_.currentIndex() >= 0)
+			playIndex(playlist_.currentIndex());   // play the same song again
+		else if (!goNext())
 			ended_ = true;  // last song finished: stay on it, paused at the end
 	}
 }
@@ -569,23 +799,42 @@ void PlayerUi::setDark(bool dark, bool instant)
 	if (instant) themeT_ = dark ? 1.0f : 0.0f;
 }
 
+void PlayerUi::toggleShuffle()
+{
+	shuffle_ = !shuffle_;
+	history_.clear();
+	showToast(shuffle_ ? "Shuffle on" : "Shuffle off", false);
+}
+
+void PlayerUi::cycleRepeat()
+{
+	repeat_ = (repeat_ + 1) % 3;
+	showToast(repeat_ == kRepeatOff ? "Repeat off" : repeat_ == kRepeatAll ? "Repeat all" : "Repeat this song", false);
+}
+
 void PlayerUi::handleShortcuts()
 {
 	const ImGuiIO& io = ImGui::GetIO();
-	if (io.WantTextInput) return;
+	// Esc closes things one layer at a time: the menu, then the search box, then an album page
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+	{
+		if (menuOpen_)
+			menuOpen_ = false;
+		else if (searchOpen_)
+			closeSearch();
+		else if (!shelfView_ && openAlbum_ >= 0)
+			openAlbum_ = -1;
+	}
+	if (io.KeyCtrl && search_ && ImGui::IsKeyPressed(ImGuiKey_F, false)) openSearch();
+	if (io.WantTextInput) return;   // typing in the search box: letters are not shortcuts
 	if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) togglePlay();
 	if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) step(+1);
 	if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) step(-1);
 	if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) player_.setVolume(player_.getVolume() + 0.05f);
 	if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) player_.setVolume(player_.getVolume() - 0.05f);
 	if (ImGui::IsKeyPressed(ImGuiKey_T, false)) dark_ = !dark_;
-	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-	{
-		if (menuOpen_)
-			menuOpen_ = false;
-		else if (!shelfView_ && openAlbum_ >= 0)
-			openAlbum_ = -1;
-	}
+	if (ImGui::IsKeyPressed(ImGuiKey_S, false)) toggleShuffle();
+	if (ImGui::IsKeyPressed(ImGuiKey_R, false)) cycleRepeat();
 }
 
 // ---- layout ----------------------------------------------------------------
@@ -629,8 +878,24 @@ void PlayerUi::computeLayout(float W, float H)
 
 // ---- main entry -------------------------------------------------------------
 
+void PlayerUi::prefetchCovers()
+{
+	if (!covers_) return;
+	const int cur = playlist_.currentIndex();
+	if (cur == lastPrefetch_) return;
+	lastPrefetch_ = cur;
+	CoverImage img;
+	// the worker takes the newest request first, so ask for current LAST
+	const int order[3] = { nextIndex(-1), nextIndex(+1), cur };
+	for (int i : order)
+		if (const Track* t = playlist_.at(i))
+			if (!t->filePath.empty()) covers_->get(t->filePath, img);
+}
+
 void PlayerUi::update()
 {
+	pollFolderLoad();
+	prefetchCovers();
 	if (!started_)
 	{
 		started_ = true;
@@ -687,10 +952,11 @@ void PlayerUi::draw()
 
 	if (playlist_.size() == 0)
 	{
-		const char* msg = "No music found";
+		const char* msg = loading_ ? "Looking for music..." : "No music found";
 		PutTextCenter(dl, F_.title[1], L_.W * 0.5f, L_.H * 0.38f, P.ink, msg);
-		PutTextCenter(dl, F_.mono, L_.W * 0.5f, L_.H * 0.38f + F_.title[1].size + 12.0f * s_, P.muted,
-			"USE THE MENU AT THE TOP LEFT TO CHOOSE A FOLDER");
+		if (!loading_)
+			PutTextCenter(dl, F_.mono, L_.W * 0.5f, L_.H * 0.38f + F_.title[1].size + 12.0f * s_, P.muted,
+				"USE THE MENU AT THE TOP LEFT TO CHOOSE A FOLDER");
 	}
 	else if (shelfView_)
 	{
@@ -801,7 +1067,7 @@ void PlayerUi::drawMenu(ImDrawList* dl)
 	dl->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), Fade(P.ink, 0.14f), 12.0f * s, 0, 1.0f);
 
 	// item: Choose folder...
-	const bool enabled = static_cast<bool>(onFolder_);
+	const bool enabled = static_cast<bool>(loader_) && !loading_;   // one folder at a time
 	const float ix = x + pad, iy = y + pad, iw = w - 2.0f * pad;
 	ImGui::SetCursorScreenPos(ImVec2(ix, iy));
 	ImGui::BeginDisabled(!enabled);
@@ -836,9 +1102,25 @@ void PlayerUi::drawMenu(ImDrawList* dl)
 // After the user picked a folder: ask the back end to load it, then start over with the new library.
 void PlayerUi::folderChosen(const std::filesystem::path& folder)
 {
-	if (!onFolder_ || folder.empty()) return;
+	if (!loader_ || folder.empty() || loading_) return;
+	loading_ = true;
+	loadScanned_ = 0;
+	loader_.start(folder);   // returns at once; pollFolderLoad() picks up the result
+}
 
-	const int count = onFolder_(folder);
+// Called every pass of the main loop (from update()). While the scan runs, the old library stays in
+// place and keeps playing; when it is done the new one is already swapped in.
+void PlayerUi::pollFolderLoad()
+{
+	if (!loading_) return;
+	int scanned = 0;
+	const int count = loader_.poll(scanned);
+	if (count == -2)
+	{
+		loadScanned_ = scanned;
+		return;
+	}
+	loading_ = false;
 	if (count < 0)
 	{
 		showToast("Could not read that folder");   // nothing changed: the old library stays
@@ -876,9 +1158,11 @@ void PlayerUi::drawTopBar(ImDrawList* dl)
 	const ImU32 dotCol = (menuHov || menuOpen_) ? P.ink : Fade(P.ink, 0.72f);
 	for (int k = -1; k <= 1; ++k)
 		dl->AddCircleFilled(ImVec2(ac.x, ac.y + k * 6.5f * s), 2.6f * s, dotCol, 12);
-	PutText(dl, F_.bold, ImVec2(margin + 2.0f * r + 12.0f * s, y + 1.0f * s), P.ink, "Music Player");
-	char count[48];
-	if (hasAlbums())
+	PutText(dl, F_.bold, ImVec2(margin + 2.0f * r + 12.0f * s, y + 1.0f * s), P.ink, "Screech");
+	char count[64];
+	if (searchActive_)
+		std::snprintf(count, sizeof count, "%d OF %s", static_cast<int>(hitTracks_.size()), TrackCount(playlist_.size()).c_str());
+	else if (hasAlbums())
 		std::snprintf(count, sizeof count, "%d %s \xC2\xB7 %s", static_cast<int>(albums_->size()),
 			albums_->size() == 1 ? "ALBUM" : "ALBUMS", TrackCount(playlist_.size()).c_str());
 	else
@@ -930,6 +1214,11 @@ void PlayerUi::drawTopBar(ImDrawList* dl)
 	const float rx = L_.W - margin;
 	PutTextRight(dl, F_.clock, rx, y - 3.0f * s, P.ink, hhmm);
 	PutTextRight(dl, F_.mono, rx, y + F_.clock.size - 1.0f * s, P.muted, UpperAscii(date).c_str());
+
+	// search: just left of the clock, in line with the Wall | Shelf toggle
+	const std::string dateUp = UpperAscii(date);
+	const float clockW = std::max(TextW(F_.clock, hhmm), TextW(F_.mono, dateUp.c_str()));
+	drawSearch(dl, rx - clockW - 22.0f * s, x0 + segW0 + segW1 + 22.0f * s, y0);
 }
 
 // ---- cover art -----------------------------------------------------------------
@@ -946,6 +1235,14 @@ void PlayerUi::drawCover(ImDrawList* dl, ImVec2 p, float size, const Track& t, b
 	{
 		dl->AddImage((ImTextureID)(intptr_t)img.texture, p, q, ImVec2(img.u0, img.v0), ImVec2(img.u1, img.v1));
 		dl->AddRect(p, q, IM_COL32(0, 0, 0, 40), 0.0f, 0, 1.0f);
+		return;
+	}
+
+	// real cover is still being decoded: a quiet blank tile, not the generated art (that made it flash)
+	if (covers_ && !t.filePath.empty() && !covers_->failed(t.filePath))
+	{
+		dl->AddRectFilled(p, q, Fade(P.ink, 0.08f));
+		dl->AddRect(p, q, Fade(P.ink, 0.10f), 0.0f, 0, 1.0f);
 		return;
 	}
 
@@ -1114,14 +1411,29 @@ void PlayerUi::drawShelf(ImDrawList* dl, float dt)
 	const ImGuiIO& io = ImGui::GetIO();
 	// which tracks are on the shelf: the album being played, or everything
 	std::vector<int>& items = shelfItems_;
+	items.clear();
 	if (!queue_.empty())
-		items = queue_;
+	{
+		for (int id : queue_)
+			if (!searchActive_ || (id >= 0 && id < static_cast<int>(hitFlag_.size()) && hitFlag_[id])) items.push_back(id);
+	}
+	else if (searchActive_)
+		items = hitTracks_;
 	else
 	{
 		items.resize(playlist_.size());
 		for (int i = 0; i < static_cast<int>(items.size()); ++i) items[i] = i;
 	}
 	const int n = static_cast<int>(items.size());
+	if (n == 0 && searchActive_)
+	{
+		// on the empty shelf, not over the cover
+		const float cx = (L_.shelfL + L_.shelfR) * 0.5f;
+		const std::string q = Fit(F_.mono, "FOR \"" + std::string(searchBuf_) + "\"", L_.shelfR - L_.shelfL);
+		PutTextCenter(dl, F_.bold, cx, L_.shelfBase - 44.0f * s, P.ink, "No matches");
+		PutTextCenter(dl, F_.mono, cx, L_.shelfBase - 44.0f * s + F_.bold.size + 6.0f * s, P.muted, q.c_str());
+		return;
+	}
 	int cur = -1;   // position of the playing track on the shelf
 	for (int i = 0; i < n; ++i)
 		if (items[i] == playlist_.currentIndex()) { cur = i; break; }
@@ -1321,8 +1633,20 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 	const float s = s_;
 	const ImGuiIO& io = ImGui::GetIO();
 	const bool albumMode = hasAlbums() && wallAlbums_;
-	const int n = albumMode ? static_cast<int>(albums_->size()) : playlist_.size();
-	const int cur = albumMode ? queueAlbum_ : playlist_.currentIndex();
+	// what the wall shows: everything, or only what the search found (items hold track / album numbers)
+	std::vector<int>& items = wallItems_;
+	if (searchActive_)
+		items = albumMode ? hitAlbums_ : hitTracks_;
+	else
+	{
+		items.resize(albumMode ? albums_->size() : static_cast<size_t>(std::max(0, playlist_.size())));
+		for (int i = 0; i < static_cast<int>(items.size()); ++i) items[i] = i;
+	}
+	const int n = static_cast<int>(items.size());
+	const int curReal = albumMode ? queueAlbum_ : playlist_.currentIndex();
+	int cur = -1;   // position of the playing song / album among the items
+	for (int k = 0; k < n; ++k)
+		if (items[k] == curReal) { cur = k; break; }
 
 	const float x0 = L_.margin, x1 = L_.W - L_.margin;
 	const float y0 = L_.wallTop, y1 = L_.wallBottom;
@@ -1337,6 +1661,14 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 	const float maxScroll = std::max(0.0f, rows * rowH - viewH);
 
 	if (hasAlbums()) drawWallHeader(dl, gx, albumMode);
+
+	if (n == 0 && searchActive_)
+	{
+		PutTextCenter(dl, F_.title[1], L_.W * 0.5f, L_.H * 0.36f, P.ink, "No matches");
+		const std::string q = Fit(F_.mono, "FOR \"" + std::string(searchBuf_) + "\"", L_.W * 0.6f);
+		PutTextCenter(dl, F_.mono, L_.W * 0.5f, L_.H * 0.36f + F_.title[1].size + 12.0f * s, P.muted, q.c_str());
+		return;
+	}
 
 	if (lastWallIndex_ != cur)
 	{
@@ -1357,6 +1689,7 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 	dl->PushClipRect(ImVec2(x0 - 24.0f * s, y0), ImVec2(x1 + 24.0f * s, y1), true);
 	for (int i = 0; i < n; ++i)
 	{
+		const int id = items[i];   // the real album / track number
 		const int row = i / cols, col = i % cols;
 		const float tx = gx + col * (tile + gapX);
 		const float ty = y0 + row * rowH - wallScroll_;
@@ -1372,14 +1705,14 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 		std::string title, line2;
 		if (albumMode)
 		{
-			const Album& a = (*albums_)[i];
+			const Album& a = (*albums_)[id];
 			drawAlbumCover(dl, p, tile, a, false);
 			title = a.title.empty() ? std::string("Unknown album") : a.title;
 			line2 = a.artist.empty() ? std::string("Unknown artist") : a.artist;
 		}
 		else
 		{
-			const Track* t = playlist_.at(i);
+			const Track* t = playlist_.at(id);
 			if (!t) continue;
 			drawCover(dl, p, tile, *t, false);
 			title = t->title;
@@ -1394,7 +1727,7 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 		PutText(dl, F_.caption, ImVec2(tx, ty2), P.muted, Fit(F_.caption, line2, tile).c_str());
 		if (albumMode)
 		{
-			const Album& a = (*albums_)[i];
+			const Album& a = (*albums_)[id];
 			std::string meta = TrackCount(static_cast<int>(a.trackIds.size()));
 			if (a.year > 0) meta += kDot + std::to_string(a.year);
 			PutText(dl, F_.mono, ImVec2(tx, ty2 + F_.caption.size + 4.0f * s), P.muted, Fit(F_.mono, meta, tile).c_str());
@@ -1408,13 +1741,13 @@ void PlayerUi::drawWall(ImDrawList* dl, float dt)
 		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 		{
 			if (albumMode)
-				openAlbum(hover);
+				openAlbum(items[hover]);
 			else if (hover == cur)
 				togglePlay();
 			else
 			{
 				clearQueue();   // a song picked from the song wall plays in normal library order
-				playIndex(hover);
+				playIndex(items[hover]);
 			}
 		}
 	}
@@ -1637,8 +1970,8 @@ void PlayerUi::drawMiniPlayer(ImDrawList* dl, const Track* cur)
 
 	// previous / next
 	// follows the album being played (if any), not just the library order
-	const bool canPrev = have && nextIndex(-1) >= 0;
-	const bool canNext = have && nextIndex(+1) >= 0;
+	const bool canPrev = have && canStep(-1);
+	const bool canNext = have && canStep(+1);
 	for (int which = 0; which < 2; ++which)
 	{
 		const float bx = which == 0 ? prevX : nextX;
@@ -1729,11 +2062,89 @@ void PlayerUi::drawMiniPlayer(ImDrawList* dl, const Track* cur)
 		char pct[16];
 		std::snprintf(pct, sizeof pct, "%d%%", static_cast<int>(vol * 100.0f + 0.5f));
 		PutText(dl, F_.mono, ImVec2(vx + vw + 10.0f * s, r3 - F_.mono.size * 0.5f), P.muted, pct);
+
+		// shuffle and repeat, at the right end of this row
+		const float bs = 26.0f * s;
+		for (int k = 0; k < 2; ++k)
+		{
+			const float bx = cx + cw - pad - bs * static_cast<float>(2 - k);
+			const float by = r3 - bs * 0.5f;
+			ImGui::SetCursorScreenPos(ImVec2(bx, by));
+			ImGui::PushID(100 + k);
+			const bool pressed = ImGui::InvisibleButton("##mode", ImVec2(bs, bs));
+			ImGui::PopID();
+			const bool hov = ImGui::IsItemHovered();
+			const bool active = k == 0 ? shuffle_ : repeat_ != 0;
+			if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+			if (pressed) { if (k == 0) toggleShuffle(); else cycleRepeat(); }
+
+			if (active)
+				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bs, by + bs), Fade(P.ink, 0.12f), 7.0f * s);
+			const ImU32 col = (active || hov) ? P.ink : P.muted;
+			const float lw = 1.6f * s;
+			const ImVec2 c(bx + bs * 0.5f, r3);
+			auto pt = [&](float x, float y) { return ImVec2(c.x + x * s, c.y + y * s); };
+			if (k == 0)
+			{
+				const ImVec2 a[4] = { pt(-7, -4), pt(-3, -4), pt(3, 4), pt(7, 4) };
+				const ImVec2 b[4] = { pt(-7, 4), pt(-3, 4), pt(3, -4), pt(7, -4) };
+				dl->AddPolyline(a, 4, col, 0, lw);
+				dl->AddPolyline(b, 4, col, 0, lw);
+				dl->AddTriangleFilled(pt(9, 4), pt(5.5f, 1.5f), pt(5.5f, 6.5f), col);
+				dl->AddTriangleFilled(pt(9, -4), pt(5.5f, -6.5f), pt(5.5f, -1.5f), col);
+			}
+			else
+			{
+				const ImVec2 a[3] = { pt(-7, 1.5f), pt(-7, -4.5f), pt(3, -4.5f) };
+				const ImVec2 b[3] = { pt(7, -1.5f), pt(7, 4.5f), pt(-3, 4.5f) };
+				dl->AddPolyline(a, 3, col, 0, lw);
+				dl->AddPolyline(b, 3, col, 0, lw);
+				dl->AddTriangleFilled(pt(7, -4.5f), pt(3.5f, -7.0f), pt(3.5f, -2.0f), col);
+				dl->AddTriangleFilled(pt(-7, 4.5f), pt(-3.5f, 2.0f), pt(-3.5f, 7.0f), col);
+				if (repeat_ == kRepeatOne)   // a small "1" in the middle
+				{
+					dl->AddLine(pt(0, -2.5f), pt(0, 2.5f), col, lw);
+					dl->AddLine(pt(-1.6f, -1.2f), pt(0, -2.5f), col, lw);
+				}
+			}
+		}
 	}
+}
+
+// A pill with a small spinner while a folder is being scanned.
+void PlayerUi::drawLoading(ImDrawList* dl)
+{
+	const float s = s_;
+	std::string text = "LOADING";
+	if (loadScanned_ > 0) text += "  " + std::to_string(loadScanned_) + (loadScanned_ == 1 ? " SONG" : " SONGS");
+	const float spin = 12.0f * s;
+	const float w = TextW(F_.mono, text.c_str()) + 24.0f * s + spin + 6.0f * s;
+	const float h = F_.mono.size + 16.0f * s;
+	const float x = L_.cardX + L_.cardW - w;
+	const float y = L_.cardY - h - 10.0f * s;
+	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), Fade(P.ink, 0.94f), h * 0.5f);
+
+	// spinner: three quarters of a circle that turns
+	const ImVec2 c(x + 14.0f * s + spin * 0.5f, y + h * 0.5f);
+	const float a0 = static_cast<float>(ImGui::GetTime()) * 6.0f;
+	const float r = 5.0f * s;
+	ImVec2 pts[14];
+	for (int i = 0; i < 14; ++i)
+	{
+		const float a = a0 + i * (4.7f / 13.0f);
+		pts[i] = ImVec2(c.x + std::cos(a) * r, c.y + std::sin(a) * r);
+	}
+	dl->AddPolyline(pts, 14, P.onInk, 0, 1.6f * s);
+	PutText(dl, F_.mono, ImVec2(x + 14.0f * s + spin + 6.0f * s, y + (h - F_.mono.size) * 0.5f), P.onInk, text.c_str());
 }
 
 void PlayerUi::drawToast(ImDrawList* dl)
 {
+	if (loading_)
+	{
+		drawLoading(dl);
+		return;
+	}
 	if (toast_.empty() || ImGui::GetTime() > toastUntil_) return;
 	const float s = s_;
 	const std::string text = Fit(F_.caption, toast_, L_.cardW - 28.0f * s);

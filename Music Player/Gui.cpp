@@ -30,15 +30,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+// the number of the icon inside the .exe; it must be the same number as in Screech.rc
+constexpr int IDI_APPICON = 101;
 
 // Defined in imgui_impl_win32.cpp (hidden behind an #if in the header)
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -105,6 +110,135 @@ namespace
 		if (g_device) { g_device->Release();    g_device = nullptr; }
 	}
 
+	// ---- remembering the window's size and position ----------------------------------------------
+	// Stored in %APPDATA%\MusicPlayer\window.ini as: left top right bottom maximized
+	std::filesystem::path WindowFile()
+	{
+		wchar_t buf[MAX_PATH] = {};
+		const DWORD n = ::GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+		if (n == 0 || n >= MAX_PATH) return {};
+		return std::filesystem::path(buf) / L"MusicPlayer" / L"window.ini";
+	}
+
+	void SaveWindowState(HWND hwnd)
+	{
+		const std::filesystem::path file = WindowFile();
+		if (file.empty()) return;
+		WINDOWPLACEMENT wp = {};
+		wp.length = sizeof(wp);
+		if (!::GetWindowPlacement(hwnd, &wp)) return;
+		const bool maximized = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+		std::error_code ec;
+		std::filesystem::create_directories(file.parent_path(), ec);
+		std::ofstream out(file);
+		if (out) out << wp.rcNormalPosition.left << ' ' << wp.rcNormalPosition.top << ' '
+			<< wp.rcNormalPosition.right << ' ' << wp.rcNormalPosition.bottom << ' ' << (maximized ? 1 : 0) << '\n';
+	}
+
+	// true and fills 'wp' if a sensible saved window exists (and is still on a connected monitor)
+	bool LoadWindowState(WINDOWPLACEMENT& wp)
+	{
+		const std::filesystem::path file = WindowFile();
+		if (file.empty()) return false;
+		std::ifstream in(file);
+		long l = 0, t = 0, r = 0, b = 0;
+		int maximized = 0;
+		if (!(in >> l >> t >> r >> b >> maximized)) return false;
+		if (r - l < 300 || b - t < 300 || r - l > 20000 || b - t > 20000) return false;
+		RECT rc = { l, t, r, b };
+		if (!::MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) return false;   // that monitor is gone
+		wp = {};
+		wp.length = sizeof(wp);
+		wp.rcNormalPosition = rc;
+		wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+		return true;
+	}
+
+	// ---- title bar text -------------------------------------------------------------------------
+	std::wstring Widen(const std::string& utf8)
+	{
+		if (utf8.empty()) return L"";
+		const int n = ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+		if (n <= 0) return L"Screech";
+		std::wstring w(static_cast<size_t>(n), L'\0');
+		::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), &w[0], n);
+		return w;
+	}
+
+	// ---- the app icon -----------------------------------------------------------------------------
+	// The real icon (app.ico, compiled into the .exe by Screech.rc) is used. MakeAppIcon below only
+	// draws a simple stand-in vinyl record in case the resource is missing.
+	HICON MakeAppIcon(int px)
+	{
+		if (px < 8) px = 8;
+		BITMAPINFO bi = {};
+		bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		bi.bmiHeader.biWidth = px;
+		bi.bmiHeader.biHeight = -px;   // top-down
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		void* bits = nullptr;
+		HDC dc = ::GetDC(nullptr);
+		HBITMAP color = ::CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+		::ReleaseDC(nullptr, dc);
+		if (!color || !bits) return nullptr;
+
+		unsigned char* out = static_cast<unsigned char*>(bits);
+		const int N = 4;   // 4x4 samples per pixel for smooth edges
+		for (int y = 0; y < px; ++y)
+			for (int x = 0; x < px; ++x)
+			{
+				float r = 0, g = 0, b = 0, a = 0;
+				for (int sy = 0; sy < N; ++sy)
+					for (int sx = 0; sx < N; ++sx)
+					{
+						const float u = (x + (sx + 0.5f) / N) / px;   // 0..1
+						const float v = (y + (sy + 0.5f) / N) / px;
+						// rounded square
+						const float hx = std::max(0.0f, std::fabs(u - 0.5f) - (0.5f - 0.22f));
+						const float hy = std::max(0.0f, std::fabs(v - 0.5f) - (0.5f - 0.22f));
+						if (hx * hx + hy * hy > 0.22f * 0.22f) continue;   // outside: transparent
+						const float g01 = (u + v) * 0.5f;
+						float cr = 44 - 26 * g01, cg = 40 - 24 * g01, cb = 74 - 40 * g01;   // indigo gradient
+						const float d = std::sqrt((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f));
+						if (d < 0.37f)
+						{
+							cr = 12; cg = 11; cb = 18;                                         // the record
+							if (std::fabs(d - 0.30f) < 0.008f || std::fabs(d - 0.235f) < 0.008f) { cr = 52; cg = 49; cb = 74; }   // grooves
+							if (d < 0.14f) { cr = 244; cg = 168; cb = 40; }                    // amber label
+							if (d < 0.025f) { cr = 30; cg = 27; cb = 48; }                     // spindle hole
+						}
+						r += cr; g += cg; b += cb; a += 1.0f;
+					}
+				unsigned char* p = out + (static_cast<size_t>(y) * px + x) * 4;
+				const float cov = a / static_cast<float>(N * N);
+				p[0] = static_cast<unsigned char>(a > 0 ? b / a : 0);   // B
+				p[1] = static_cast<unsigned char>(a > 0 ? g / a : 0);   // G
+				p[2] = static_cast<unsigned char>(a > 0 ? r / a : 0);   // R
+				p[3] = static_cast<unsigned char>(cov * 255.0f + 0.5f); // A
+			}
+
+		std::vector<unsigned char> maskBits(static_cast<size_t>(((px + 15) / 16) * 2) * px, 0);
+		HBITMAP mask = ::CreateBitmap(px, px, 1, 1, maskBits.data());
+		ICONINFO ii = {};
+		ii.fIcon = TRUE;
+		ii.hbmColor = color;
+		ii.hbmMask = mask;
+		HICON icon = ::CreateIconIndirect(&ii);
+		::DeleteObject(color);
+		if (mask) ::DeleteObject(mask);
+		return icon;
+	}
+
+	// The icon from the .exe's resources, at the size Windows asks for; the drawn one if that fails.
+	HICON LoadAppIcon(int w, int h)
+	{
+		HICON icon = static_cast<HICON>(::LoadImageW(::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON),
+			IMAGE_ICON, w, h, LR_DEFAULTCOLOR));
+		return icon ? icon : MakeAppIcon(w);
+	}
+
 	LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
@@ -130,6 +264,9 @@ namespace
 		case WM_SYSCOMMAND:
 			if ((wParam & 0xfff0) == SC_KEYMENU) return 0; // disable the Alt menu
 			break;
+		case WM_CLOSE:
+			SaveWindowState(hWnd);   // remember where the window was
+			break;               // then let Windows close it as usual
 		case WM_DESTROY:
 			::PostQuitMessage(0);
 			return 0;
@@ -476,7 +613,7 @@ namespace
 	};
 }
 
-int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums, FolderHandler onFolder)
+int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums, FolderLoader loader, GuiSettings* settings, const std::filesystem::path& initialFolder, SearchFn search)
 {
 	ImGui_ImplWin32_EnableDpiAwareness();
 	float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
@@ -488,9 +625,13 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 	wc.hInstance = ::GetModuleHandleW(nullptr);
 	wc.hCursor = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // 32512 = IDC_ARROW
 	wc.lpszClassName = L"MusicPlayerWindow";
+	HICON bigIcon = LoadAppIcon(::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON));
+	HICON smallIcon = LoadAppIcon(::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON));
+	wc.hIcon = bigIcon;
+	wc.hIconSm = smallIcon;
 	::RegisterClassExW(&wc);
 
-	HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Music Player", WS_OVERLAPPEDWINDOW,
+	HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Screech", WS_OVERLAPPEDWINDOW,
 		100, 100, static_cast<int>(1280 * dpi), static_cast<int>(800 * dpi),
 		nullptr, nullptr, wc.hInstance, nullptr);
 
@@ -501,7 +642,11 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 		return 1;
 	}
 
-	::ShowWindow(hwnd, SW_SHOWDEFAULT);
+	WINDOWPLACEMENT saved = {};
+	if (LoadWindowState(saved))
+		::SetWindowPlacement(hwnd, &saved);   // last size, position and maximised state
+	else
+		::ShowWindow(hwnd, SW_SHOWDEFAULT);
 	::UpdateWindow(hwnd);
 
 	IMGUI_CHECKVERSION();
@@ -529,9 +674,18 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 	ui.setFonts(fonts, dpi);
 	ui.setCoverProvider(&covers);
 	ui.setAlbums(albums);
-	ui.setFolderHandler(std::move(onFolder));
+	ui.setFolderLoader(std::move(loader));
+	ui.setSearch(std::move(search));
+	if (!initialFolder.empty())
+		ui.folderChosen(initialFolder);   // the window opens at once; the songs load in the background
+	if (settings)
+	{
+		ui.setDark(settings->dark, true);          // start in the saved theme, without the fade
+		player.setVolume(settings->volume);        // and at the saved volume
+	}
 
 	FolderPicker picker;
+	std::string lastTitle;
 	const float clear[4] = { 0.96f, 0.95f, 0.99f, 1.0f };
 	bool done = false;
 	while (!done)
@@ -548,6 +702,16 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 		// Keep the music going even when nothing is being drawn (window minimised or hidden):
 		// this is what starts the next song when the current one ends.
 		ui.update();
+
+		// window title = the current song (also visible on the taskbar while minimised)
+		{
+			const std::string title = ui.windowTitle();
+			if (title != lastTitle)
+			{
+				lastTitle = title;
+				::SetWindowTextW(hwnd, Widen(title).c_str());
+			}
+		}
 
 		// Don't burn CPU while the window is hidden or minimised
 		if (g_occluded && g_swapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED)
@@ -589,6 +753,12 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 		if (picker.poll(folder) && !folder.empty()) ui.folderChosen(folder);
 	}
 
+	if (settings)
+	{
+		settings->dark = ui.isDark();              // hand the final theme and volume back to the caller
+		settings->volume = player.getVolume();
+	}
+
 	picker.shutdown();
 	covers.shutdown();   // stop the loader thread and free the textures before the device goes away
 	ImGui_ImplDX11_Shutdown();
@@ -598,5 +768,7 @@ int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* al
 	CleanupDevice();
 	::DestroyWindow(hwnd);
 	::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	if (bigIcon) ::DestroyIcon(bigIcon);
+	if (smallIcon) ::DestroyIcon(smallIcon);
 	return 0;
 }
