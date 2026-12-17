@@ -1,6 +1,7 @@
 ﻿# CMakeList.txt : CMake project for Music Player, include source and define
 # project specific logic here.
 #
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 # Add source to this project's executable.
 add_executable (CMakeTarget "Music Player.cpp" "Music Player.h" "AudioPlayer.h" "AudioPlayer.cpp" "Track.h" "Playlist.h" "Playlist.cpp" "Library.h" "Library.cpp" "Metadata.h" "Metadata.cpp" "Gui.cpp" "Gui.h" "GuiUi.cpp" "GuiUi.h"  "Cover.h" "Cover.cpp" "Album.h" "Settings.cpp" "Settings.h" "Screech.rc" "Cache.h" "Cache.cpp")
