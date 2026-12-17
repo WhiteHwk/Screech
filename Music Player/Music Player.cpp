@@ -63,27 +63,27 @@ int main(int argc, char** argv)
 		albums = buildAlbums(playlist);
 	}
 
-	LibraryLoader loader;                       // a variable in main, before runGui
-	std::filesystem::path pendingFolder;        // remembers which folder is being loaded
+	LibraryLoader loader;
+	std::filesystem::path pendingFolder;
 
 	FolderLoader folderLoader;
 
 	folderLoader.start = [&](const std::filesystem::path& folder)
 	{
 		pendingFolder = folder;
-		loader.start(folder);                   // returns immediately
+		loader.start(folder);
 	};
 
 	folderLoader.poll = [&](int& scanned) -> int
 	{
-		if (!loader.finished())                 // still scanning
+		if (!loader.finished())
 		{
 			scanned = loader.scanned();
 			return -2;
 		}
 		Playlist fresh;
 		int count = loader.result(fresh);
-		if (count < 0) return -1;               // failed or cancelled: keep the old library
+		if (count < 0) return -1;
 		playlist = fresh;
 		albums = buildAlbums(playlist);
 		if (count > 0) settings.lastFolder = pendingFolder;
@@ -95,12 +95,14 @@ int main(int argc, char** argv)
 		GuiSettings gs;
 		gs.dark = settings.dark;
 		gs.volume = settings.volume;
+		gs.trayMode = settings.trayMode;
 		auto search = [&](const std::string& query)
 		{
 			return searchTracks(playlist, query);
 		};
+		auto lyrics = [](const std::filesystem::path& p) { return readLyrics(p);};
 
-		int gui = runGui(player, playlist, &albums, folderLoader, &gs, startFolder,search);
+		int gui = runGui(player, playlist, &albums, folderLoader, &gs, startFolder,search,lyrics);
 		
 		settings.dark = gs.dark;
 		settings.volume = gs.volume;

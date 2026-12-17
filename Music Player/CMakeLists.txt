@@ -11,7 +11,7 @@ find_package(taglib CONFIG REQUIRED)
 target_link_libraries(CMakeTarget PRIVATE TagLib::tag)
 
 find_package(imgui CONFIG REQUIRED)
-target_link_libraries(CMakeTarget PRIVATE imgui::imgui d3d11 dxgi ole32 shell32)
+target_link_libraries(CMakeTarget PRIVATE imgui::imgui d3d11 dxgi ole32 shell32 dwmapi)
 
 if (CMAKE_VERSION VERSION_GREATER 3.12)
   set_property(TARGET CMakeTarget PROPERTY CXX_STANDARD 20)

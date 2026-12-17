@@ -2,6 +2,7 @@
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
 #include <taglib/tpropertymap.h>
+#include <string>
 
 bool readMetadata(Track& track)
 {
@@ -31,4 +32,28 @@ bool readMetadata(Track& track)
 		}
 	}
 	return true;
+}
+
+std::string readLyrics(const std::filesystem::path& file)
+{
+	try
+	{
+		TagLib::FileRef f(file.c_str());
+		if (f.isNull()) return "";
+
+		TagLib::PropertyMap props = f.properties();
+
+		for (const auto& kv : props)
+		{
+			const std::string key = kv.first.to8Bit(true);
+			if (key.rfind("LYRICS", 0) == 0 || key == "UNSYNCEDLYRICS")
+			{
+				TagLib::String joined = kv.second.toString("\n");
+				if (!joined.isEmpty())
+					return joined.to8Bit(true);
+			}
+		}
+	}
+	catch(...){}
+	return "";
 }

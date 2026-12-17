@@ -4,7 +4,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <random>
 #include <string>
 #include <utility>
@@ -24,6 +26,11 @@ class Playlist;
 // Search: gets the text typed in the search box and returns the numbers of the matching tracks
 // (indexes into the Playlist). An empty result means "nothing matched".
 using SearchFn = std::function<std::vector<int>(const std::string& query)>;
+
+// Optional: gives the lyrics stored inside a song file (empty string = none). It runs on a helper thread,
+// one call per song, only while the lyrics panel is open. If the text has [mm:ss.xx] time tags (LRC), the
+// lyrics follow the song; otherwise they are shown as plain text that you can scroll.
+using LyricsFn = std::function<std::string(const std::filesystem::path& file)>;
 
 // Loads a music folder in the background. The window calls start() once and then poll() on every pass
 // of its main loop until poll() stops returning -2.
@@ -56,6 +63,7 @@ struct UiFonts
 	UiFont mono;      // little uppercase labels
 	UiFont spine;     // vertical text on the book spines
 	UiFont clock;     // the time, top right
+	UiFont lyric;     // lyrics
 	UiFont title[4];  // big heading, largest to smallest
 };
 
@@ -83,10 +91,20 @@ public:
 	virtual bool get(const std::filesystem::path& file, CoverImage& out) = 0;
 	// true once it is known that this file has no cover (so the UI can try the next track of an album)
 	virtual bool failed(const std::filesystem::path& file) { (void)file; return false; }
+	// the Screech logo for the top bar (true and fills `out` if it is available)
+	virtual bool logo(CoverImage& out) { (void)out; return false; }
 };
 
 // Call once after ImGui::CreateContext() and before the first frame.
 void LoadUiFonts(UiFonts& out, float dpiScale, const UiFontFiles& files);
+
+struct LyricLine
+{
+	float time = -1.0f;                 // seconds, -1 = plain (not synced) lyrics
+	std::string text;
+	std::vector<std::string> wrap;      // the text cut into lines that fit the panel
+	float y = 0.0f, h = 0.0f;           // position / height inside the panel's scrolling area
+};
 
 class PlayerUi
 {
@@ -115,6 +133,9 @@ public:
 	void setSearchText(const std::string& text);   // opens the search box with this text (also handy for tests)
 	// The window code (Gui.cpp) asks every frame: did the user click "Choose folder"? If so it opens the
 	// system folder dialog (that cannot happen in the middle of a frame) and hands the result to folderChosen.
+	// Full screen (F11 or the menu): the window code does the work, then tells us the new state.
+	bool takeFullscreenToggle() { const bool r = fullscreenToggle_; fullscreenToggle_ = false; return r; }
+	void setFullscreen(bool on) { fullscreen_ = on; }
 	bool takeFolderRequest() { const bool r = folderRequested_; folderRequested_ = false; return r; }
 	void folderChosen(const std::filesystem::path& folder);
 
@@ -130,6 +151,30 @@ public:
 	// Call once per frame, between ImGui::NewFrame() and ImGui::Render().
 	void draw();
 
+	// Remote control: used by the media keys and the tray menu (Gui.cpp). They need no window.
+	void mediaPlayPause() { togglePlay(); }
+	void mediaNext() { step(+1); }
+	void mediaPrevious() { step(-1); }
+	void mediaPause();
+	bool isPlayingNow() const { return playingNow_; }
+
+	// Tray: what the window's close button does. 0 = it quits, 1 = it hides the window to the tray (the music keeps
+	// playing). Changed from the three-dot menu, remembered via GuiSettings.
+	int trayMode() const { return trayMode_; }
+	void setTrayMode(int mode) { trayMode_ = (mode == 0) ? 0 : 1; }   // (an old saved 2 = "minimize to tray" no longer exists: it becomes 1)
+
+	// The window is about to be destroyed (hidden to the tray): forget everything that points into it.
+	// Call setFonts() and setCoverProvider() again when a new window opens.
+	void detachWindow() { covers_ = nullptr; menuOpen_ = false; seekDrag_ = false; lastPrefetch_ = -2; snapScroll_ = true; lastWallIndex_ = -2; lastShelfIndex_ = -2; }
+
+	// Lyrics: setLyrics turns the feature on (the button in the player and the L key); showLyrics opens the panel.
+	void setLyrics(LyricsFn fn) { lyricsFn_ = std::move(fn); lyricsPath_.clear(); lyricsState_ = 0; }
+	void showLyrics(bool on) { lyricsOn_ = on; }
+
+	// Colours for the window's title bar, so it matches the current theme (they follow the theme fade).
+	unsigned int chromeBg() const;
+	unsigned int chromeInk() const;
+
 	// Text for the window's title bar: the current song, or "Music Player" when nothing is loaded.
 	std::string windowTitle() const;
 
@@ -144,7 +189,9 @@ private:
 		float shelfL = 0, shelfR = 0, shelfBase = 0, spineMax = 0, liftPx = 0;
 		float cardX = 0, cardY = 0, cardW = 0, cardH = 0;
 		float wallTop = 0, wallBottom = 0;
+		float lyricsL = 0, lyricsR = 0, lyricsT = 0, lyricsB = 0;   // the lyrics panel (left side)
 	};
+
 
 	// actions
 	void playCurrent();
@@ -160,6 +207,9 @@ private:
 	void cycleRepeat();
 	void prefetchCovers();                              // asks for the covers of the current, next and previous song early
 	int lastPrefetch_ = -2;
+	int loadRetries_ = 0;                               // a song that fails to load is tried again a few times (a file can be busy for a moment)
+	int retryIndex_ = -1;
+	std::chrono::steady_clock::time_point retryAt_;
 	int nextIndex(int direction) const;                 // next track to play, or -1 at the end of the queue
 	void playAlbum(int albumIndex, int startPos);
 	void clearQueue();
@@ -178,7 +228,9 @@ private:
 	void drawTopBar(ImDrawList* dl);
 	void drawThemeButton(ImDrawList* dl);
 	void drawHero(ImDrawList* dl, const Track& t, float dt);
-	void drawHeroText(ImDrawList* dl, const Track& t);
+	void drawHeroText(ImDrawList* dl, const Track& t, float alpha);
+	void drawLyrics(ImDrawList* dl, const Track* cur, float dt, float alpha);
+	void updateLyrics();                                // starts / collects the background read of the lyrics
 	void drawShelf(ImDrawList* dl, float dt);
 	void drawWall(ImDrawList* dl, float dt);
 	void drawWallHeader(ImDrawList* dl, float gridLeft, bool albumMode);
@@ -190,6 +242,7 @@ private:
 	void openSearch();
 	void closeSearch();
 	void refreshSearch();
+	void drawNote(ImDrawList* dl, const std::string& message, bool error, bool spinner, float alpha);
 	void drawLoading(ImDrawList* dl);
 	void drawCover(ImDrawList* dl, ImVec2 p, float size, const Track& t, bool withLabels) const;
 
@@ -248,6 +301,32 @@ private:
 	bool loading_ = false;            // a folder is being scanned in the background
 	int loadScanned_ = 0;             // songs found so far, for the "Loading..." pill
 	bool menuOpen_ = false;          // the three-dot menu
+	int trayMode_ = 1;               // see trayMode()
+	bool fullscreen_ = false;        // the window is full screen right now
+	bool fullscreenToggle_ = false;  // F11 / the menu asked to switch
+
+	// small animations
+	float heroAnim_ = 1.0f;                // 0 .. 1 after the song changes (the record slides out, the album settles, the text fades in)
+	long long heroKey_ = -1;               // which song the animation belongs to
+	float playHoverT_ = 0.0f, playPressT_ = 0.0f;   // the play button swells under the mouse and shrinks when pressed
+	float menuT_ = 0.0f;                   // the three-dot menu fades in
+
+	// lyrics
+	LyricsFn lyricsFn_;
+	bool lyricsOn_ = false;           // the user wants lyrics (the panel only opens for songs that have them)
+	bool lyricsAsked_ = false;        // the user just switched it on: say so if this song has none
+	void toggleLyrics() { lyricsOn_ = !lyricsOn_; lyricsAsked_ = lyricsOn_; }
+	float lyricsT_ = 0.0f;            // 0 .. 1 slide animation
+	float lyricsE_ = 0.0f;            // the same, eased
+	std::filesystem::path lyricsPath_;   // the song the lyrics below belong to
+	int lyricsState_ = 0;             // 0 nothing asked, 1 loading, 2 ready, 3 this song has none
+	std::future<std::string> lyricsFuture_;
+	std::vector<LyricLine> lyrics_;
+	bool lyricsSynced_ = false;
+	float lyricsLayoutW_ = -1.0f, lyricsTotalH_ = 0.0f;
+	float lyricScroll_ = 0.0f, lyricTarget_ = 0.0f;
+	bool lyricsSnap_ = true;
+	float lyricBrowse_ = 0.0f;       // seconds left of free scrolling (the lyrics stop following the song meanwhile)
 	bool folderRequested_ = false;
 	bool toastError_ = true;
 

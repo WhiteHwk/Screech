@@ -11,7 +11,7 @@ static std::filesystem::path cacheFile()
 	size_t len = 0;
 	_dupenv_s(&buf, &len, "APPDATA");
 	if (!buf) return "";
-	std::filesystem::path file = std::filesystem::path(buf) / "MusicPlayer" / "library.cache";
+	std::filesystem::path file = std::filesystem::path(buf) / "Screech" / "library.cache";
 	free(buf);
 	return file;
 }

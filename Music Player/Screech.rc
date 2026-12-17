@@ -1,9 +1,13 @@
 // Screech.rc - resources compiled into the .exe: the app icon and the name Windows shows for it
 
-#include <winver.h>
+// (No #include <winver.h>: the resource compiler could not always find it. VS_VERSION_INFO is just the number 1.)
+#define VS_VERSION_INFO 1
 
 // The icon. Explorer, the taskbar, Alt+Tab and the title bar all use it.
-101 ICON "app.ico"
+101 ICON "app.ico"      // 101 must match IDI_APPICON in Gui.cpp
+
+// The logo shown in the top bar (a PNG). 102 must match IDR_LOGO in Gui.cpp.
+102 RCDATA "Screech_logo.png"
 
 // The text Windows shows in Task Manager and in the file's Properties > Details tab.
 VS_VERSION_INFO VERSIONINFO

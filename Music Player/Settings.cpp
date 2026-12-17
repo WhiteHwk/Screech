@@ -6,7 +6,7 @@ static std::filesystem::path settingsFile()
 	size_t len = 0;
 	_dupenv_s(&buf, &len, "APPDATA");
 	if (!buf) return "";
-	std::filesystem::path file = std::filesystem::path(buf) / "MusicPlayer" / "settings.txt";
+	std::filesystem::path file = std::filesystem::path(buf) / "Screech" / "settings.txt";
 	free(buf);
 	return file;
 }
@@ -34,7 +34,8 @@ Settings loadSettings()
 			}
 			catch (...) {}
 		}
-		else if (key == "dark") s.dark = (value=="1");
+		else if (key == "dark") s.dark = (value == "1");
+		else if (key == "tray") s.trayMode = (value == "1");
 	}
 	s.volume = std::clamp(s.volume, 0.0f, 1.0f);
 	return s;
@@ -51,6 +52,7 @@ void saveSettings(const Settings& s)
 	out << "folder=" << s.lastFolder.string() << "\n";
 	out << "volume=" << s.volume << "\n";
 	out << "dark=" << (s.dark ? 1:0) << "\n";
+	out << "tray=" << (s.trayMode ? 1:0) << "\n";
 
 }
 

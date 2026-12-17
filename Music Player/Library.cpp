@@ -21,20 +21,20 @@ int scanFolder(const std::filesystem::path& directoryPath, Playlist& playlist, s
 			if (!supportedExt.contains(ext)) continue;
 
 			auto u = entry.path().u8string();
-			std::string key(u.begin(), u.end());           // not .string(): it can mangle non-English names
+			std::string key(u.begin(), u.end());
 
 			std::error_code ec1, ec2;
 			auto size = fs::file_size(entry.path(), ec1);
 			long long stamp = fs::last_write_time(entry.path(), ec2).time_since_epoch().count();
-			bool usable = !ec1 && !ec2;                    // if Windows could not tell us, read the file the normal way
+			bool usable = !ec1 && !ec2;
 
 			Track t;
 			auto hit = usable ? oldCache.find(key) : oldCache.end();
 
 			if (hit != oldCache.end() && hit->second.size == size && hit->second.stamp == stamp)
 			{
-				t = hit->second.track;          // same file as last time: reuse its tags
-				t.filePath = entry.path();      // the path isn't stored in the cache's track data, so set it again
+				t = hit->second.track;
+				t.filePath = entry.path();
 			}
 			else
 			{

@@ -16,5 +16,6 @@
 #include "Library.h"
 #include "Gui.h"
 #include "Settings.h"
+#include "Metadata.h"
 
 bool startPlayingSong(AudioPlayer& player, const Playlist& playlist);

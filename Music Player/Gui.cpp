@@ -26,6 +26,9 @@
 #include <objbase.h>
 #include <shobjidl.h>   // IFileOpenDialog
 #include <shlobj.h>     // SHBrowseForFolderW (fallback)
+#include <shellapi.h>   // Shell_NotifyIconW (tray icon)
+#include <dwmapi.h>     // DwmSetWindowAttribute (title bar colours)
+#pragma comment(lib, "dwmapi.lib")
 #include <tchar.h>
 
 #include <algorithm>
@@ -44,6 +47,7 @@
 
 // the number of the icon inside the .exe; it must be the same number as in Screech.rc
 constexpr int IDI_APPICON = 101;
+constexpr int IDR_LOGO = 102;   // the logo PNG in Screech.rc
 
 // Defined in imgui_impl_win32.cpp (hidden behind an #if in the header)
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -56,6 +60,17 @@ namespace
 	IDXGISwapChain* g_swapChain = nullptr;
 	ID3D11RenderTargetView* g_renderTarget = nullptr;
 	bool                    g_occluded = false;
+
+	// ---- tray / media keys: shared between the window procedures and the main loop ----------------
+	constexpr UINT WM_TRAYICON = WM_APP + 1;
+	enum Cmd { CMD_SHOW = 1, CMD_PLAYPAUSE, CMD_NEXT, CMD_PREV, CMD_PAUSE, CMD_QUIT };
+	int                     g_trayMode = 1;         // copy of PlayerUi::trayMode()
+	bool                    g_hide = false;         // the window asked to go to the tray
+	bool                    g_closed = false;       // the window was closed for real (quit)
+	bool                    g_playing = false;      // for the tray menu text
+	std::vector<int>        g_cmds;                 // commands waiting for the main loop
+	UINT                    g_taskbarCreated = 0;   // Explorer restarted: the tray icon must be added again
+	bool                    g_trayAdded = false;
 	UINT                    g_resizeW = 0, g_resizeH = 0;
 
 	void CreateRenderTarget()
@@ -111,13 +126,44 @@ namespace
 	}
 
 	// ---- remembering the window's size and position ----------------------------------------------
-	// Stored in %APPDATA%\MusicPlayer\window.ini as: left top right bottom maximized
+	// Stored in %APPDATA%\Screech\window.ini as: left top right bottom maximized
 	std::filesystem::path WindowFile()
 	{
 		wchar_t buf[MAX_PATH] = {};
 		const DWORD n = ::GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
 		if (n == 0 || n >= MAX_PATH) return {};
-		return std::filesystem::path(buf) / L"MusicPlayer" / L"window.ini";
+		return std::filesystem::path(buf) / L"Screech" / L"window.ini";
+	}
+
+	bool g_fullscreen = false;          // the window is full screen right now
+	WINDOWPLACEMENT g_beforeFullscreen = {};   // where it was before
+
+	// F11: the window loses its frame and covers the whole monitor; the same call brings it back.
+	void ToggleFullscreen(HWND hwnd)
+	{
+		const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+		if (!g_fullscreen)
+		{
+			g_beforeFullscreen.length = sizeof(g_beforeFullscreen);
+			MONITORINFO mi = {};
+			mi.cbSize = sizeof(mi);
+			if (!::GetWindowPlacement(hwnd, &g_beforeFullscreen) ||
+				!::GetMonitorInfoW(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+				return;
+			::SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW));
+			::SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+				mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+				SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+			g_fullscreen = true;
+		}
+		else
+		{
+			::SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+			::SetWindowPlacement(hwnd, &g_beforeFullscreen);
+			::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+			g_fullscreen = false;
+		}
 	}
 
 	void SaveWindowState(HWND hwnd)
@@ -126,7 +172,8 @@ namespace
 		if (file.empty()) return;
 		WINDOWPLACEMENT wp = {};
 		wp.length = sizeof(wp);
-		if (!::GetWindowPlacement(hwnd, &wp)) return;
+		if (g_fullscreen) wp = g_beforeFullscreen;   // save the normal window, not the full screen one
+		else if (!::GetWindowPlacement(hwnd, &wp)) return;
 		const bool maximized = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
 		std::error_code ec;
 		std::filesystem::create_directories(file.parent_path(), ec);
@@ -265,13 +312,129 @@ namespace
 			if ((wParam & 0xfff0) == SC_KEYMENU) return 0; // disable the Alt menu
 			break;
 		case WM_CLOSE:
+			if (g_trayMode == 1)
+			{
+				g_hide = true;   // close button -> tray (the main loop closes the window)
+				return 0;
+			}
 			SaveWindowState(hWnd);   // remember where the window was
-			break;               // then let Windows close it as usual
+			g_closed = true;         // a real close: the program ends
+			break;                   // then let Windows destroy the window as usual
 		case WM_DESTROY:
-			::PostQuitMessage(0);
+			return 0;                // (the main loop decides when the program ends)
+		}
+		return ::DefWindowProcW(hWnd, msg, wParam, lParam);
+	}
+
+	// A hidden window that is always there: it owns the tray icon and the media keys, so they keep
+	// working while the main window does not exist.
+	LRESULT WINAPI HostProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+	{
+		if (msg == g_taskbarCreated && g_taskbarCreated != 0)
+		{
+			g_trayAdded = false;   // Explorer restarted: the main loop adds the icon again
+			return 0;
+		}
+		switch (msg)
+		{
+		case WM_HOTKEY:
+			if (wParam == 1) g_cmds.push_back(CMD_PLAYPAUSE);
+			else if (wParam == 2) g_cmds.push_back(CMD_NEXT);
+			else if (wParam == 3) g_cmds.push_back(CMD_PREV);
+			else if (wParam == 4) g_cmds.push_back(CMD_PAUSE);
+			return 0;
+		case WM_TRAYICON:
+			if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK)
+				g_cmds.push_back(CMD_SHOW);
+			else if (lParam == WM_RBUTTONUP)
+			{
+				HMENU menu = ::CreatePopupMenu();
+				::AppendMenuW(menu, MF_STRING, CMD_SHOW, L"Open Screech");
+				::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+				::AppendMenuW(menu, MF_STRING, CMD_PLAYPAUSE, g_playing ? L"Pause" : L"Play");
+				::AppendMenuW(menu, MF_STRING, CMD_NEXT, L"Next");
+				::AppendMenuW(menu, MF_STRING, CMD_PREV, L"Previous");
+				::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+				::AppendMenuW(menu, MF_STRING, CMD_QUIT, L"Quit");
+				POINT pt;
+				::GetCursorPos(&pt);
+				::SetForegroundWindow(hWnd);   // otherwise the menu does not close when you click elsewhere
+				const int cmd = static_cast<int>(::TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, nullptr));
+				::PostMessageW(hWnd, WM_NULL, 0, 0);
+				::DestroyMenu(menu);
+				if (cmd != 0) g_cmds.push_back(cmd);
+			}
 			return 0;
 		}
 		return ::DefWindowProcW(hWnd, msg, wParam, lParam);
+	}
+
+	// Paints the title bar in the player's colours and switches the minimise / maximise / close buttons to the
+	// light or dark style. (Windows 11 shows the colours; older Windows still gets the dark / light style.)
+	// The numbers are DWMWA_USE_IMMERSIVE_DARK_MODE (20, and 19 on older builds), DWMWA_BORDER_COLOR (34),
+	// DWMWA_CAPTION_COLOR (35) and DWMWA_TEXT_COLOR (36).
+	void ApplyTitleBar(HWND hwnd, unsigned int bg, unsigned int ink, bool dark)
+	{
+		static unsigned int lastBg = 0xFFFFFFFFu, lastInk = 0xFFFFFFFFu;
+		static int lastDark = -1;
+		static HWND lastWnd = nullptr;
+		if (hwnd != lastWnd)   // a new window (after the tray): apply everything again
+		{
+			lastWnd = hwnd;
+			lastBg = lastInk = 0xFFFFFFFFu;
+			lastDark = -1;
+		}
+		const COLORREF cBg = bg & 0x00FFFFFFu;     // ImGui colours are 0xAABBGGRR, a COLORREF is 0x00BBGGRR
+		const COLORREF cInk = ink & 0x00FFFFFFu;
+		if (static_cast<int>(dark) != lastDark)
+		{
+			const BOOL on = dark ? TRUE : FALSE;
+			::DwmSetWindowAttribute(hwnd, 20, &on, sizeof(on));
+			::DwmSetWindowAttribute(hwnd, 19, &on, sizeof(on));
+			lastDark = dark ? 1 : 0;
+		}
+		if (cBg != lastBg)
+		{
+			::DwmSetWindowAttribute(hwnd, 35, &cBg, sizeof(cBg));
+			::DwmSetWindowAttribute(hwnd, 34, &cBg, sizeof(cBg));
+			lastBg = cBg;
+		}
+		if (cInk != lastInk)
+		{
+			::DwmSetWindowAttribute(hwnd, 36, &cInk, sizeof(cInk));
+			lastInk = cInk;
+		}
+	}
+
+	// Adds / removes / updates the tray icon so it matches the tray setting and the song title.
+	void SyncTray(HWND host, HICON icon, bool wanted, const std::wstring& tip)
+	{
+		static std::wstring lastTip;
+		NOTIFYICONDATAW nid = {};
+		nid.cbSize = sizeof(nid);
+		nid.hWnd = host;
+		nid.uID = 1;
+		if (wanted && !g_trayAdded)
+		{
+			nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+			nid.uCallbackMessage = WM_TRAYICON;
+			nid.hIcon = icon;
+			wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+			g_trayAdded = ::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+			lastTip = tip;
+		}
+		else if (!wanted && g_trayAdded)
+		{
+			::Shell_NotifyIconW(NIM_DELETE, &nid);
+			g_trayAdded = false;
+		}
+		else if (wanted && tip != lastTip)
+		{
+			nid.uFlags = NIF_TIP;
+			wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+			::Shell_NotifyIconW(NIM_MODIFY, &nid);
+			lastTip = tip;
+		}
 	}
 
 	// Full path of a font in C:\Windows\Fonts, or "" if it isn't there.
@@ -373,6 +536,7 @@ namespace
 		}
 
 		void shutdown() { if (worker_.joinable()) worker_.join(); }
+		bool busy() const { return busy_; }
 
 	private:
 		std::thread worker_;
@@ -396,6 +560,27 @@ namespace
 			worker_ = std::thread([this] { workerLoop(); });
 		}
 		~CoverTextures() override { shutdown(); }
+
+		// The Screech logo: the PNG that Screech.rc built into the exe, made into a texture the first time it is asked for.
+		bool logo(CoverImage& out) override
+		{
+			if (!logoSrv_ && !logoTried_)
+			{
+				logoTried_ = true;
+				if (HRSRC res = ::FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_LOGO), MAKEINTRESOURCEW(10)))   // (10 = RT_RCDATA)
+				{
+					const DWORD size = ::SizeofResource(nullptr, res);
+					const void* data = ::LockResource(::LoadResource(nullptr, res));
+					CoverPixels px;
+					if (data && size > 0 && decodeImageBytes(static_cast<const unsigned char*>(data), size, 256, px))
+						logoSrv_ = upload(px);
+				}
+			}
+			if (!logoSrv_) return false;   // no logo in the exe: the top bar just shows the name
+			out = CoverImage();
+			out.texture = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(logoSrv_));
+			return true;
+		}
 
 		// UI thread
 		bool get(const std::filesystem::path& file, CoverImage& out) override
@@ -471,9 +656,12 @@ namespace
 			for (auto& kv : entries_)
 				if (kv.second.srv) { kv.second.srv->Release(); kv.second.srv = nullptr; }
 			entries_.clear();
+			if (logoSrv_) { logoSrv_->Release(); logoSrv_ = nullptr; }
 		}
 
 	private:
+		ID3D11ShaderResourceView* logoSrv_ = nullptr;
+		bool logoTried_ = false;
 		using Key = std::filesystem::path::string_type;
 		enum class State { Loading, Ready, None };   // None = this file has no (readable) cover
 		struct Entry
@@ -613,162 +801,321 @@ namespace
 	};
 }
 
-int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums, FolderLoader loader, GuiSettings* settings, const std::filesystem::path& initialFolder, SearchFn search)
+namespace
+{
+	// Runs what the media keys and the tray menu asked for. Sets show / quit for the main loop.
+	void HandleCommands(PlayerUi& ui, bool& show, bool& quit)
+	{
+		const std::vector<int> cmds = std::move(g_cmds);
+		g_cmds.clear();
+		for (int c : cmds)
+		{
+			switch (c)
+			{
+			case CMD_SHOW:      show = true; break;
+			case CMD_PLAYPAUSE: ui.mediaPlayPause(); break;
+			case CMD_NEXT:      ui.mediaNext(); break;
+			case CMD_PREV:      ui.mediaPrevious(); break;
+			case CMD_PAUSE:     ui.mediaPause(); break;
+			case CMD_QUIT:      quit = true; break;
+			}
+		}
+	}
+
+	std::wstring TrayTip(const PlayerUi& ui)
+	{
+		return Widen(ui.windowTitle());
+	}
+
+	// Gives memory back to Windows (the pages we are not using are moved out of the working set).
+	void TrimMemory()
+	{
+		::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+	}
+}
+
+int runGui(AudioPlayer& player, Playlist& playlist, const std::vector<Album>* albums, FolderLoader loader, GuiSettings* settings, const std::filesystem::path& initialFolder, SearchFn search, LyricsFn lyrics)
 {
 	ImGui_ImplWin32_EnableDpiAwareness();
-	float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
+	const HINSTANCE inst = ::GetModuleHandleW(nullptr);
+
+	HICON bigIcon = LoadAppIcon(::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON));
+	HICON smallIcon = LoadAppIcon(::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON));
 
 	WNDCLASSEXW wc = {};
 	wc.cbSize = sizeof(wc);
 	wc.style = CS_CLASSDC;
 	wc.lpfnWndProc = WndProc;
-	wc.hInstance = ::GetModuleHandleW(nullptr);
+	wc.hInstance = inst;
 	wc.hCursor = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // 32512 = IDC_ARROW
 	wc.lpszClassName = L"MusicPlayerWindow";
-	HICON bigIcon = LoadAppIcon(::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON));
-	HICON smallIcon = LoadAppIcon(::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON));
 	wc.hIcon = bigIcon;
 	wc.hIconSm = smallIcon;
 	::RegisterClassExW(&wc);
 
-	HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Screech", WS_OVERLAPPEDWINDOW,
-		100, 100, static_cast<int>(1280 * dpi), static_cast<int>(800 * dpi),
-		nullptr, nullptr, wc.hInstance, nullptr);
+	// The hidden "host" window: owns the tray icon and the media keys, lives as long as the program.
+	WNDCLASSEXW hc = {};
+	hc.cbSize = sizeof(hc);
+	hc.lpfnWndProc = HostProc;
+	hc.hInstance = inst;
+	hc.lpszClassName = L"ScreechHost";
+	::RegisterClassExW(&hc);
+	g_taskbarCreated = ::RegisterWindowMessageW(L"TaskbarCreated");
+	HWND host = ::CreateWindowExW(WS_EX_TOOLWINDOW, hc.lpszClassName, L"Screech", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+	// media keys work even when another program is in front (ignored if some other program owns them)
+	::RegisterHotKey(host, 1, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE);
+	::RegisterHotKey(host, 2, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK);
+	::RegisterHotKey(host, 3, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK);
+	::RegisterHotKey(host, 4, MOD_NOREPEAT, VK_MEDIA_STOP);
 
-	if (!CreateDevice(hwnd))
-	{
-		CleanupDevice();
-		::UnregisterClassW(wc.lpszClassName, wc.hInstance);
-		return 1;
-	}
-
-	WINDOWPLACEMENT saved = {};
-	if (LoadWindowState(saved))
-		::SetWindowPlacement(hwnd, &saved);   // last size, position and maximised state
-	else
-		::ShowWindow(hwnd, SW_SHOWDEFAULT);
-	::UpdateWindow(hwnd);
-
-	IMGUI_CHECKVERSION();
-	ImGui::CreateContext();
-	ImGuiIO& io = ImGui::GetIO();
-	io.IniFilename = nullptr;                 // don't write imgui.ini next to the exe
-	ImGui::StyleColorsLight();
-
-	ImGui_ImplWin32_Init(hwnd);
-	ImGui_ImplDX11_Init(g_device, g_context);
-
-	// Fonts: these ship with Windows. Any that are missing fall back to ImGui's built-in font.
-	UiFontFiles files;
-	files.regular = WindowsFont("segoeui.ttf");
-	files.bold = WindowsFont("segoeuib.ttf");
-	files.black = WindowsFont("seguibl.ttf");
-	files.mono = WindowsFont("consola.ttf");
-	files.indic = WindowsFont("Nirmala.ttf");   // Devanagari etc. (Hindi song names)
-	UiFonts fonts;
-	LoadUiFonts(fonts, dpi, files);
-
-	CoverTextures covers(g_device);
-
+	// The player's state lives here, outside the window, so the music and the settings
+	// survive while the window is hidden in the tray.
 	PlayerUi ui(player, playlist);
-	ui.setFonts(fonts, dpi);
-	ui.setCoverProvider(&covers);
 	ui.setAlbums(albums);
 	ui.setFolderLoader(std::move(loader));
 	ui.setSearch(std::move(search));
+	ui.setLyrics(std::move(lyrics));
 	if (!initialFolder.empty())
 		ui.folderChosen(initialFolder);   // the window opens at once; the songs load in the background
 	if (settings)
 	{
 		ui.setDark(settings->dark, true);          // start in the saved theme, without the fade
 		player.setVolume(settings->volume);        // and at the saved volume
+		ui.setTrayMode(settings->trayMode);
 	}
+	g_trayMode = ui.trayMode();
 
-	FolderPicker picker;
-	std::string lastTitle;
-	const float clear[4] = { 0.96f, 0.95f, 0.99f, 1.0f };
-	bool done = false;
-	while (!done)
-	{
-		MSG msg;
-		while (::PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE))
+	int result = 0;
+	bool quit = false;
+
+	// ---- the window: opens, runs until it is closed or hidden. Returns 0 = quit, 1 = hidden to the tray, -1 = error
+	auto runWindow = [&]() -> int
 		{
-			::TranslateMessage(&msg);
-			::DispatchMessageW(&msg);
-			if (msg.message == WM_QUIT) done = true;
-		}
-		if (done) break;
-
-		// Keep the music going even when nothing is being drawn (window minimised or hidden):
-		// this is what starts the next song when the current one ends.
-		ui.update();
-
-		// window title = the current song (also visible on the taskbar while minimised)
-		{
-			const std::string title = ui.windowTitle();
-			if (title != lastTitle)
-			{
-				lastTitle = title;
-				::SetWindowTextW(hwnd, Widen(title).c_str());
-			}
-		}
-
-		// Don't burn CPU while the window is hidden or minimised
-		if (g_occluded && g_swapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED)
-		{
-			::Sleep(10);
-			continue;
-		}
-		g_occluded = false;
-
-		if (g_resizeW != 0 && g_resizeH != 0)
-		{
-			CleanupRenderTarget();
-			g_swapChain->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
+			g_hide = false;
+			g_closed = false;
+			g_fullscreen = false;
+			g_occluded = false;
 			g_resizeW = g_resizeH = 0;
-			CreateRenderTarget();
+
+			const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
+			HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Screech", WS_OVERLAPPEDWINDOW,
+				100, 100, static_cast<int>(1280 * dpi), static_cast<int>(800 * dpi),
+				nullptr, nullptr, inst, nullptr);
+
+			ApplyTitleBar(hwnd, ui.chromeBg(), ui.chromeInk(), ui.isDark());   // before the window is shown, so it never flashes white
+
+			if (!CreateDevice(hwnd))
+			{
+				CleanupDevice();
+				::DestroyWindow(hwnd);
+				return -1;
+			}
+
+			WINDOWPLACEMENT saved = {};
+			if (LoadWindowState(saved))
+				::SetWindowPlacement(hwnd, &saved);   // last size, position and maximised state
+			else
+				::ShowWindow(hwnd, SW_SHOWDEFAULT);
+			::UpdateWindow(hwnd);
+			::SetForegroundWindow(hwnd);
+
+			IMGUI_CHECKVERSION();
+			ImGui::CreateContext();
+			ImGuiIO& io = ImGui::GetIO();
+			io.IniFilename = nullptr;                 // don't write imgui.ini next to the exe
+			ImGui::StyleColorsLight();
+
+			ImGui_ImplWin32_Init(hwnd);
+			ImGui_ImplDX11_Init(g_device, g_context);
+
+			// Fonts: these ship with Windows. Any that are missing fall back to ImGui's built-in font.
+			UiFontFiles files;
+			files.regular = WindowsFont("segoeui.ttf");
+			files.bold = WindowsFont("segoeuib.ttf");
+			files.black = WindowsFont("seguibl.ttf");
+			files.mono = WindowsFont("consola.ttf");
+			files.indic = WindowsFont("Nirmala.ttf");   // Devanagari etc. (Hindi song names)
+			UiFonts fonts;
+			LoadUiFonts(fonts, dpi, files);
+
+			CoverTextures covers(g_device);
+			ui.setFonts(fonts, dpi);
+			ui.setCoverProvider(&covers);
+
+			FolderPicker picker;
+			std::string lastTitle;
+			const float clear[4] = { 0.96f, 0.95f, 0.99f, 1.0f };
+			int outcome = 0;
+			while (true)
+			{
+				MSG msg;
+				bool gotQuit = false;
+				while (::PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE))
+				{
+					::TranslateMessage(&msg);
+					::DispatchMessageW(&msg);
+					if (msg.message == WM_QUIT) gotQuit = true;
+				}
+				if (gotQuit || g_closed) { outcome = 0; break; }
+
+				// media keys / tray menu
+				bool show = false;
+				bool quitCmd = false;
+				HandleCommands(ui, show, quitCmd);
+				if (quitCmd) { outcome = 0; SaveWindowState(hwnd); break; }
+				if (show)
+				{
+					::ShowWindow(hwnd, SW_RESTORE);
+					::SetForegroundWindow(hwnd);
+				}
+
+				// the close button asked for the tray (not while the folder dialog is open)
+				if (g_hide)
+				{
+					g_hide = false;
+					if (picker.busy()) { ::ShowWindow(hwnd, SW_RESTORE); }
+					else { SaveWindowState(hwnd); outcome = 1; break; }
+				}
+
+				// Keep the music going even when nothing is being drawn (window minimised or hidden):
+				// this is what starts the next song when the current one ends.
+				ui.update();
+				if (ui.takeFullscreenToggle())
+				{
+					ToggleFullscreen(hwnd);
+					ui.setFullscreen(g_fullscreen);
+				}
+				g_trayMode = ui.trayMode();
+				g_playing = ui.isPlayingNow();
+				ApplyTitleBar(hwnd, ui.chromeBg(), ui.chromeInk(), ui.isDark());   // follows the light / dark fade
+
+				// window title = the current song (also visible on the taskbar while minimised); same text for the tray
+				{
+					const std::string title = ui.windowTitle();
+					if (title != lastTitle)
+					{
+						lastTitle = title;
+						::SetWindowTextW(hwnd, Widen(title).c_str());
+					}
+				}
+				SyncTray(host, smallIcon, g_trayMode != 0, TrayTip(ui));
+
+				// Don't burn CPU while the window is hidden or minimised
+				if (g_occluded && g_swapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED)
+				{
+					::Sleep(10);
+					continue;
+				}
+				g_occluded = false;
+
+				if (g_resizeW != 0 && g_resizeH != 0)
+				{
+					CleanupRenderTarget();
+					g_swapChain->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
+					g_resizeW = g_resizeH = 0;
+					CreateRenderTarget();
+				}
+
+				covers.pump();   // turn finished cover pictures into textures
+
+				ImGui_ImplDX11_NewFrame();
+				ImGui_ImplWin32_NewFrame();
+				ImGui::NewFrame();
+
+				ui.draw();
+
+				ImGui::Render();
+				g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
+				g_context->ClearRenderTargetView(g_renderTarget, clear);
+				ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+				HRESULT hr = g_swapChain->Present(1, 0);   // 1 = wait for vsync
+				g_occluded = (hr == DXGI_STATUS_OCCLUDED);
+
+				// "Choose folder..." was clicked: the system dialog must open between frames, not during one
+				if (ui.takeFolderRequest()) picker.start(hwnd);
+
+				// the dialog runs on its own thread; when it is closed, load the folder it returned
+				std::filesystem::path folder;
+				if (picker.poll(folder) && !folder.empty()) ui.folderChosen(folder);
+			}
+
+			// Tear everything down, so nothing stays in memory while the window is hidden.
+			picker.shutdown();
+			ui.detachWindow();   // PlayerUi must not keep pointers to the fonts and covers we are about to free
+			covers.shutdown();   // stop the loader thread and free the textures before the device goes away
+			ImGui_ImplDX11_Shutdown();
+			ImGui_ImplWin32_Shutdown();
+			ImGui::DestroyContext();
+
+			CleanupDevice();
+			if (!g_closed) ::DestroyWindow(hwnd);   // (after a normal close, Windows already did)
+			return outcome;
+		};
+
+	// ---- the tray: no window, no DirectX, no ImGui. Only the music, the tray icon and the media keys.
+	// Returns true if the window should open again, false to quit.
+	auto runTray = [&]() -> bool
+		{
+			SyncTray(host, smallIcon, true, TrayTip(ui));
+			TrimMemory();
+			::SetTimer(host, 1, 150, nullptr);   // wakes us a few times a second to start the next song
+			bool show = false;
+			int ticks = 0;
+			std::string lastTitle = ui.windowTitle();
+			while (!quit && !show)
+			{
+				MSG msg;
+				const BOOL r = ::GetMessageW(&msg, nullptr, 0U, 0U);   // sleeps until something happens: no CPU
+				if (r <= 0) { quit = true; break; }
+				::TranslateMessage(&msg);
+				::DispatchMessageW(&msg);
+
+				HandleCommands(ui, show, quit);
+				ui.update();
+				g_playing = ui.isPlayingNow();
+				const std::string title = ui.windowTitle();
+				if (title != lastTitle)
+				{
+					lastTitle = title;
+					SyncTray(host, smallIcon, true, TrayTip(ui));
+				}
+				if (msg.message == WM_TIMER && ++ticks == 30) TrimMemory();   // once more, after the drivers let go
+			}
+			::KillTimer(host, 1);
+			return show;
+		};
+
+	bool show = true;
+	while (!quit)
+	{
+		if (show)
+		{
+			const int r = runWindow();
+			if (r < 0) { result = 1; break; }
+			if (r == 0) quit = true;
+			else show = false;
 		}
-
-		covers.pump();   // turn finished cover pictures into textures
-
-		ImGui_ImplDX11_NewFrame();
-		ImGui_ImplWin32_NewFrame();
-		ImGui::NewFrame();
-
-		ui.draw();
-
-		ImGui::Render();
-		g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
-		g_context->ClearRenderTargetView(g_renderTarget, clear);
-		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-
-		HRESULT hr = g_swapChain->Present(1, 0);   // 1 = wait for vsync
-		g_occluded = (hr == DXGI_STATUS_OCCLUDED);
-
-		// "Choose folder..." was clicked: the system dialog must open between frames, not during one
-		if (ui.takeFolderRequest()) picker.start(hwnd);
-
-		// the dialog runs on its own thread; when it is closed, load the folder it returned
-		std::filesystem::path folder;
-		if (picker.poll(folder) && !folder.empty()) ui.folderChosen(folder);
+		else
+			show = runTray();
 	}
 
 	if (settings)
 	{
-		settings->dark = ui.isDark();              // hand the final theme and volume back to the caller
+		settings->dark = ui.isDark();              // hand the final theme, volume and tray setting back to the caller
 		settings->volume = player.getVolume();
+		settings->trayMode = ui.trayMode();
 	}
 
-	picker.shutdown();
-	covers.shutdown();   // stop the loader thread and free the textures before the device goes away
-	ImGui_ImplDX11_Shutdown();
-	ImGui_ImplWin32_Shutdown();
-	ImGui::DestroyContext();
-
-	CleanupDevice();
-	::DestroyWindow(hwnd);
-	::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	SyncTray(host, smallIcon, false, L"");
+	::UnregisterHotKey(host, 1);
+	::UnregisterHotKey(host, 2);
+	::UnregisterHotKey(host, 3);
+	::UnregisterHotKey(host, 4);
+	::DestroyWindow(host);
+	::UnregisterClassW(hc.lpszClassName, inst);
+	::UnregisterClassW(wc.lpszClassName, inst);
 	if (bigIcon) ::DestroyIcon(bigIcon);
 	if (smallIcon) ::DestroyIcon(smallIcon);
-	return 0;
+	return result;
 }

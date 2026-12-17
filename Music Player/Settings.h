@@ -12,6 +12,7 @@ struct Settings
 	std::filesystem::path lastFolder;
 	float volume = 0.8f;
 	bool dark = false;
+	bool trayMode = 1;
 };
 
 static std::filesystem::path settingsFile();

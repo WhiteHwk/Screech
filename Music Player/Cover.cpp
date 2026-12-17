@@ -42,10 +42,13 @@ bool loadCoverPixels(const std::filesystem::path& file, int maxSize, CoverPixels
 {
 	TagLib::ByteVector bytes;
 	if (!extractPictureBytes(file, bytes)) return false;
+	return decodeImageBytes(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), maxSize, out);
+}
 
+bool decodeImageBytes(const unsigned char* data, size_t size, int maxSize, CoverPixels& out)
+{
 	int w = 0, h = 0, channels = 0;
-	unsigned char* pixels = stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bytes.data()),
-		static_cast<int>(bytes.size()), &w, &h, &channels, 4);
+	unsigned char* pixels = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &channels, 4);
 	if (!pixels) return false;
 	if (w <= 0 || h <= 0) { stbi_image_free(pixels); return false; }
 
