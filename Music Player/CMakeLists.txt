@@ -6,6 +6,12 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 # Add source to this project's executable.
 add_executable (CMakeTarget "Music Player.cpp" "Music Player.h" "AudioPlayer.h" "AudioPlayer.cpp" "Track.h" "Playlist.h" "Playlist.cpp" "Library.h" "Library.cpp" "Metadata.h" "Metadata.cpp" "Gui.cpp" "Gui.h" "GuiUi.cpp" "GuiUi.h"  "Cover.h" "Cover.cpp" "Album.h" "Settings.cpp" "Settings.h" "Screech.rc" "Cache.h" "Cache.cpp")
 
+if (MSVC)
+    target_link_options(CMakeTarget PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:/SUBSYSTEM:WINDOWS>
+        $<$<NOT:$<CONFIG:Debug>>:/ENTRY:mainCRTStartup>)
+endif()
+
 set_target_properties(CMakeTarget PROPERTIES OUTPUT_NAME "Screech")
 
 find_package(taglib CONFIG REQUIRED)

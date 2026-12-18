@@ -3,6 +3,8 @@
 #define NOMINMAX
 #include <filesystem>
 #include <vector>
+#include <windows.h>
+#include <cstdio>
 #include "Music Player.h"
 
 using namespace std;
@@ -54,6 +56,13 @@ int main(int argc, char** argv)
 
 	if (useConsole)
 	{
+		if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole())
+		{
+			FILE* f = nullptr;
+			freopen_s(&f, "CONOUT$", "w", stdout);
+			freopen_s(&f, "CONOUT$", "w", stderr);
+			freopen_s(&f, "CONIN$", "r", stdin);
+		}
 		int songCount = scanFolder(startFolder, playlist);
 		if (songCount <= 0)
 		{
@@ -106,6 +115,7 @@ int main(int argc, char** argv)
 		
 		settings.dark = gs.dark;
 		settings.volume = gs.volume;
+		settings.trayMode = gs.trayMode;
 		saveSettings(settings);
 		return gui;
 	}

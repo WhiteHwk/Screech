@@ -556,7 +556,7 @@ void LoadUiFonts(UiFonts& out, float dpi, const UiFontFiles& files)
 	out.mono = AddOneFont(files.mono, files.indic, 12.0f * dpi, true);
 	out.spine = AddOneFont(files.bold, files.indic, 11.0f * dpi, true);
 	out.clock = AddOneFont(files.bold, files.indic, 26.0f * dpi, false);
-	out.lyric = AddOneFont(files.bold, files.indic, 22.0f * dpi, true);
+	out.lyric = AddOneFont(files.bold, files.indic, 30.0f * dpi, true);
 	const float titleSizes[4] = { 46.0f, 38.0f, 30.0f, 24.0f };
 	for (int i = 0; i < 4; ++i)
 		out.title[i] = AddOneFont(files.black.empty() ? files.bold : files.black, files.indic, titleSizes[i] * dpi, true);
